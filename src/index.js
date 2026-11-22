@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import { SEED_QUESTIONS } from "./seed.js";
+import { SEED_QUESTIONS, SEED_QUESTIONS_V2 } from "./seed.js";
 
 const CATEGORIES = ["Weird", "Hypothetical", "Deep-ish", "Chaos"];
 const REACTIONS = ["😂", "😍", "🤨", "💀", "🔥", "🥹", "😬", "👀"];
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+const MAX_ROUNDS = 80;
 const ROOM_TTL_MS = 1000 * 60 * 60 * 48; // live rooms tidy themselves up after 2 days
 
 const json = (data, status = 200) =>
@@ -38,7 +39,7 @@ export function scoreRound(round) {
 }
 
 export function vibe(room) {
-  const rounds = [...room.history, ...(room.round ? [room.round] : [])];
+  const rounds = room.rounds || [];
   const scores = rounds.map((r) => scoreRound(r).combined).filter((x) => x !== null);
   if (!scores.length) return null;
   const raw = avg(scores) + 0.2 * room.flags.green - 0.3 * room.flags.red;
@@ -133,6 +134,14 @@ export default {
 export class Room extends DurableObject {
   async load() {
     if (!this.room) this.room = (await this.ctx.storage.get("room")) || null;
+    const r = this.room;
+    if (r && !r.rounds) {
+      // rooms created before the queue existed
+      r.rounds = [...(r.history || []), ...(r.round ? [r.round] : [])];
+      r.nextN = r.rounds.length + 1;
+      delete r.history;
+      delete r.round;
+    }
     return this.room;
   }
 
@@ -188,8 +197,8 @@ export class Room extends DurableObject {
         hostKey: crypto.randomUUID(),
         createdAt: Date.now(),
         status: "live",
-        round: null,
-        history: [],
+        rounds: [],
+        nextN: 1,
         flags: { red: 0, green: 0 },
         reactions: 0,
         report: null,
@@ -217,10 +226,12 @@ export class Room extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  archiveRound() {
-    const r = this.room.round;
-    if (r && (Object.keys(r.votes).length || r.gist)) this.room.history.push(r);
-    this.room.round = null;
+  findRound(n) {
+    return this.room.rounds.find((r) => r.n === Number(n));
+  }
+
+  latestRound() {
+    return this.room.rounds[this.room.rounds.length - 1] || null;
   }
 
   async webSocketMessage(ws, raw) {
@@ -247,52 +258,74 @@ export class Room extends DurableObject {
 
     switch (msg.type) {
       case "draw": {
-        if (!isHost || !msg.q) return;
-        this.archiveRound();
-        room.round = {
-          n: room.history.length + 1,
-          q: {
-            id: Number.isInteger(msg.q.id) ? msg.q.id : null,
-            text: clampStr(msg.q.text, 300),
-            category: clampStr(msg.q.category, 20),
-            chaos: !!msg.q.chaos,
-            answer: clampStr(msg.q.answer, 200) || null,
-          },
-          gist: "",
-          votes: {},
-          flags: { red: 0, green: 0 },
-          startedAt: Date.now(),
-        };
+        // one question, or a whole hand of them
+        if (!isHost) return;
+        const qs = (Array.isArray(msg.qs) ? msg.qs : msg.q ? [msg.q] : []).slice(0, 10);
+        if (!qs.length || room.rounds.length + qs.length > MAX_ROUNDS) return;
+        for (const q of qs) {
+          room.rounds.push({
+            n: room.nextN++,
+            q: {
+              id: Number.isInteger(q.id) ? q.id : null,
+              text: clampStr(q.text, 300),
+              category: clampStr(q.category, 20),
+              chaos: !!q.chaos,
+              answer: clampStr(q.answer, 200) || null,
+            },
+            gist: "",
+            votes: {},
+            flags: { red: 0, green: 0 },
+            startedAt: Date.now(),
+          });
+        }
         await this.save();
-        this.broadcast({ type: "fx", kind: "draw" });
+        this.broadcast({ type: "fx", kind: "draw", count: qs.length });
+        this.broadcastState();
+        return;
+      }
+      case "discard": {
+        if (!isHost) return;
+        const r = this.findRound(msg.n);
+        if (!r || Object.keys(r.votes).length) return;
+        room.rounds = room.rounds.filter((x) => x !== r);
+        await this.save();
         this.broadcastState();
         return;
       }
       case "gist": {
-        if (!isHost || !room.round) return;
-        room.round.gist = clampStr(msg.text, 200);
+        const r = isHost && this.findRound(msg.n);
+        if (!r) return;
+        r.gist = clampStr(msg.text, 200);
         await this.save();
         this.broadcastState();
         return;
       }
       case "vote": {
-        if (!room.round) return;
+        const r = this.findRound(msg.n);
+        if (!r) return;
         const score = Math.round(Number(msg.score));
         if (!(score >= 1 && score <= 10)) return;
         const key = isHost ? "__host" : `crew:${me.name}`;
-        room.round.votes[key] = { name: me.name, score, host: isHost };
+        const note = isHost ? "" : clampStr(msg.note, 80);
+        r.votes[key] = { name: me.name, score, host: isHost, ...(note ? { note } : {}) };
         await this.save();
-        this.broadcast({ type: "fx", kind: "vote", name: me.name, score, host: isHost });
+        if (!msg.quiet) this.broadcast({ type: "fx", kind: "vote", name: me.name, score, host: isHost, n: r.n });
         this.broadcastState();
         return;
       }
       case "flag": {
         const kind = msg.kind === "red" ? "red" : "green";
         room.flags[kind]++;
-        if (room.round) room.round.flags[kind]++;
+        const r = this.findRound(msg.n) || this.latestRound();
+        if (r) r.flags[kind]++;
         await this.save();
         this.broadcast({ type: "fx", kind: "flag", flag: kind, name: me.name });
         this.broadcastState();
+        return;
+      }
+      case "caughtup": {
+        const count = Math.max(0, Math.min(MAX_ROUNDS, Math.round(Number(msg.count)) || 0));
+        if (count) this.broadcast({ type: "fx", kind: "caughtup", name: me.name, count });
         return;
       }
       case "react": {
@@ -331,7 +364,6 @@ export class Room extends DurableObject {
       }
       case "end": {
         if (!isHost) return;
-        this.archiveRound();
         room.status = "ended";
         room.report = this.buildReport();
         try {
@@ -349,7 +381,7 @@ export class Room extends DurableObject {
 
   buildReport() {
     const room = this.room;
-    const rounds = room.history.map((r) => {
+    const rounds = room.rounds.filter((r) => Object.keys(r.votes).length || r.gist).map((r) => {
       const s = scoreRound(r);
       return {
         n: r.n,
@@ -446,17 +478,26 @@ export class Library extends DurableObject {
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     `);
-    const seeded = this.sql.exec("SELECT value FROM meta WHERE key = 'seeded'").toArray().length;
-    if (!seeded) {
-      const now = Math.floor(Date.now() / 1000);
-      SEED_QUESTIONS.forEach(([text, category, author, answer], i) =>
+    // Seed batches are added once each, so new starter questions reach existing decks
+    // without duplicating or touching anything already there.
+    const batches = [SEED_QUESTIONS, SEED_QUESTIONS_V2];
+    const legacy = this.sql.exec("SELECT value FROM meta WHERE key = 'seeded'").toArray().length;
+    const row = this.sql.exec("SELECT value FROM meta WHERE key = 'seed_version'").toArray()[0];
+    let version = row ? Number(row.value) : legacy ? 1 : 0;
+    const now = Math.floor(Date.now() / 1000);
+    while (version < batches.length) {
+      const batch = batches[version];
+      const existing = new Set(this.sql.exec("SELECT text FROM questions").toArray().map((r) => r.text));
+      batch.forEach(([text, category, author, answer], i) => {
+        if (existing.has(text)) return;
         this.sql.exec(
           "INSERT INTO questions (text, category, author, answer, created_at) VALUES (?, ?, ?, ?, ?)",
-          text, category, author, answer ?? null, now - SEED_QUESTIONS.length + i
-        )
-      );
-      this.sql.exec("INSERT INTO meta (key, value) VALUES ('seeded', '1')");
+          text, category, author, answer ?? null, now - batch.length + i
+        );
+      });
+      version++;
     }
+    this.sql.exec("INSERT OR REPLACE INTO meta (key, value) VALUES ('seed_version', ?)", String(version));
   }
 
   listQuestions() {

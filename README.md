@@ -10,13 +10,16 @@ Runs entirely on **Cloudflare Workers**: the Worker serves the app and API, one 
 
 1. **You (on the date):** open the app → *Begin the experiment* → you get a 4-letter code. Tap **Invite 💌** to send it to the group chat.
 2. **The crew:** open the app → *Join the review panel* → enter the code.
-3. Tap **🎲 Draw a question**. It shuffles like a slot machine and lands on a question from your deck (15% chance of a ⚡ **Chaos Card** dare instead).
-4. Type a sneaky one-line gist of their answer so the crew knows what they said.
-5. Everyone rates it 1–10 (💀 → 💍). Your score and the panel's average are combined.
+3. Tap **🎲 Draw a question**, or **🃏 Deal 5** to get a whole hand to ask over the evening. It shuffles like a slot machine and lands on a question from your deck (15% chance of a ⚡ **Chaos Card** dare instead).
+4. Whenever you get a moment, tap **Fill in ▶** to add a one-line gist and your score for every question in one go.
+5. The crew don't need to watch their phones: when they look, a **"While you were away"** digest shows what happened, and **Review ▶** walks them through every question they haven't rated, one swipe each, with an optional note for the report.
 6. **Reviewer 2** 🧐 comments on every answer, never kindly.
 7. Hit **🏁 End date** to publish the report card: score, a journal-style decision (*Accepted / Minor revisions / Desk reject / Retracted*), best and worst answers, and flag counts.
 
 ## Silly extras
+
+- 📬 **Catch-up queue** for the crew (with a little `(3)` counter in the browser tab)
+- 🗒️ **Reviewer notes** on scores, shown on the cards and in the final report
 
 - 💖 Hearts drift up the background, burst out wherever you tap, and trail the mouse on desktop
 - 📈 **Rizz-o-meter™**: a live heart that slides along the vibe bar
@@ -37,7 +40,7 @@ Every push to `main` deploys via GitHub Actions (`.github/workflows/deploy.yml`)
 1. finds your Cloudflare account,
 2. deploys the Worker to `https://pocket-quiz.<your-subdomain>.workers.dev`.
 
-The question deck seeds itself with ~42 starter questions the first time it's used.
+The question deck seeds itself with 107 starter questions (including a Trivia Desk with right answers) the first time it's used.
 
 **Repo secrets** (Settings → Secrets and variables → Actions):
 

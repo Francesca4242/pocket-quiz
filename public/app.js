@@ -260,9 +260,11 @@ const S = {
   room: null,
   me: null,
   deck: null,
-  rendered: { n: null, ended: false },
+  rendered: { skeleton: false, ended: false },
   whispers: [],
-  myVotes: {},
+  seen: new Set(),
+  openAnswers: new Set(),
+  sheet: null,
   stealth: false,
 };
 
@@ -276,8 +278,12 @@ function teardown() {
   S.ws = null;
   S.room = null;
   S.me = null;
-  S.rendered = { n: null, ended: false };
+  S.rendered = { skeleton: false, ended: false };
   S.whispers = [];
+  S.seen = new Set();
+  S.openAnswers = new Set();
+  S.digestChecked = false;
+  document.title = "Peer Review";
   $$(".overlay, .stealth").forEach((el) => el.remove());
 }
 
@@ -525,7 +531,7 @@ function isHost() {
 function renderLive() {
   const r = S.room;
   const host = isHost();
-  S.rendered = { n: undefined, ended: false };
+  S.rendered = { skeleton: false, ended: false };
   app.innerHTML = `
     <div class="topbar">
       <a class="icon-btn" href="#/" aria-label="Home">🏠</a>
@@ -548,6 +554,7 @@ function updateLive() {
   if (!r || !body) return;
 
   if (r.status === "ended") {
+    closeSheet();
     if (!S.rendered.ended) {
       S.rendered.ended = true;
       body.innerHTML = r.report ? reportHTML(r.report, { reportId: r.reportId }) : `<p>Review closed.</p>`;
@@ -556,18 +563,20 @@ function updateLive() {
     return;
   }
 
-  const n = r.round?.n ?? null;
-  if (S.rendered.n === undefined) body.innerHTML = liveSkeleton();
-  if (S.rendered.n !== n) {
-    renderQuestion(S.rendered.n !== undefined);
-    renderRoundInputs();
-    S.rendered.n = n;
+  if (!S.rendered.skeleton) {
+    body.innerHTML = liveSkeleton();
+    S.rendered.skeleton = true;
   }
   renderPeople();
   renderVibe();
-  renderVotes();
+  if (!isHost() && !S.digestChecked) {
+    S.digestChecked = true;
+    showDigest();
+  }
+  renderQueueBanner();
+  renderRounds();
   renderFlags();
-  if (!isHost()) renderGist();
+  updateSheetMeta();
 }
 
 function liveSkeleton() {
@@ -582,16 +591,16 @@ function liveSkeleton() {
       </div>` : ""}
     <div class="people" id="people"></div>
     <div class="card vibe" id="vibe"></div>
-    <div class="qwrap" id="qwrap"></div>
-    ${host ? `<button class="btn primary block big" id="draw-btn">${pick(DRAW_LABELS)}</button>` : ""}
+    ${host ? `
+      <div class="draw-row">
+        <button class="btn primary big" id="draw-btn">${pick(DRAW_LABELS)}</button>
+        <button class="btn lilac" id="hand-btn" title="Draw 5 questions at once">🃏 Deal 5</button>
+      </div>
+      <p class="small muted center" style="margin-top:8px">Deal a hand, ask them whenever, then fill in the gists &amp; scores in one go 🤫</p>` : ""}
+    <div id="digest"></div>
+    <div id="queue-banner"></div>
     <div id="whispers" class="whispers"></div>
-    ${host ? "" : `<div id="gist"></div>`}
-    <div id="round-inputs"></div>
-    <div class="card" id="votes-card" hidden>
-      <div class="row spread"><h3>Peer reviews</h3><span class="small muted" id="round-avg"></span></div>
-      <div class="votes" id="votes" style="margin-top:10px"></div>
-      <div id="r2" style="margin-top:12px"></div>
-    </div>
+    <div id="rounds" class="stack"></div>
     <div class="flag-row" id="flags"></div>
     ${host ? "" : `
       <div class="card">
@@ -632,9 +641,12 @@ function bindLiveBody() {
     if (S.view !== "live") return;
     const t = e.target.closest("button, [data-emoji]");
     if (!t) return;
-    if (t.id === "draw-btn") return drawQuestion(t);
+    if (t.id === "draw-btn") return drawQuestions(1, t);
+    if (t.id === "hand-btn") return drawQuestions(5, t);
     if (t.id === "end-btn") return confirmEnd();
     if (t.id === "share-btn") return shareInvite();
+    if (t.id === "queue-btn") return openSheet(pendingForMe().map((r) => r.n));
+    if (t.dataset.review) return openSheet([+t.dataset.review]);
     if (t.dataset.emoji && t.closest("#react-bar")) {
       send({ type: "react", emoji: t.dataset.emoji });
       buzz(15);
@@ -650,6 +662,16 @@ function bindLiveBody() {
       renderWhispers();
     }
   });
+  app.addEventListener(
+    "toggle",
+    (e) => {
+      const d = e.target;
+      if (!d.matches?.(".answer-reveal[data-n]")) return;
+      if (d.open) S.openAnswers.add(+d.dataset.n);
+      else S.openAnswers.delete(+d.dataset.n);
+    },
+    true
+  );
   app.addEventListener("submit", (e) => {
     if (S.view !== "live") return;
     if (e.target.id === "whisper-form") {
@@ -668,10 +690,108 @@ function bindLiveBody() {
       f.text.value = "";
       f.answer.value = "";
     }
-    if (e.target.id === "gist-form") {
-      e.preventDefault();
-      sendGist();
-    }
+  });
+}
+
+// ---------- whose turn is it
+function myVoteKey() {
+  return isHost() ? "__host" : `crew:${S.me?.name || store.get("name")}`;
+}
+function myVote(round) {
+  return round?.votes?.[myVoteKey()]?.score ?? null;
+}
+function pendingForMe() {
+  return (S.room?.rounds || []).filter((r) => myVote(r) === null);
+}
+
+function renderQueueBanner() {
+  const el = $("#queue-banner");
+  if (!el) return;
+  const pending = pendingForMe();
+  const total = S.room.rounds.length;
+  document.title = pending.length && !isHost() ? `(${pending.length}) Peer Review` : "Peer Review";
+  if (!total) {
+    el.innerHTML = "";
+    return;
+  }
+  if (!pending.length) {
+    el.innerHTML = `<div class="queue-banner done"><span class="big">✨</span><div><b>All caught up!</b><div class="small muted">${isHost() ? "Every question has your score." : "You've reviewed everything. Phone down, live your life 💅"}</div></div></div>`;
+    return;
+  }
+  const n = pending.length;
+  const host = isHost();
+  el.innerHTML = `
+    <div class="queue-banner">
+      <span class="big ${n ? "beat" : ""}">${host ? "📝" : "📬"}</span>
+      <div class="grow">
+        <b>${n} question${n === 1 ? "" : "s"} ${host ? "to fill in" : "waiting for your review"}</b>
+        <div class="small muted">${host ? "Gist + your score, all in one go" : "Rate them all in one quick swipe-through"}</div>
+      </div>
+      <button class="btn sm primary" id="queue-btn">${host ? "Fill in" : "Review"} ▶</button>
+    </div>`;
+}
+
+function roundStatus(r) {
+  const s = scoreRound(r);
+  const mine = myVote(r);
+  if (isHost()) {
+    if (mine === null && !r.gist) return `<span class="status-chip todo">📝 to fill in</span>`;
+    if (mine === null) return `<span class="status-chip todo">⭐ needs your score</span>`;
+    if (!r.gist) return `<span class="status-chip">💬 no gist</span>`;
+    return `<span class="status-chip ok">✅ ${s.n} review${s.n === 1 ? "" : "s"}</span>`;
+  }
+  if (mine === null) return `<span class="status-chip todo">👀 not reviewed</span>`;
+  return `<span class="status-chip ok">✅ you said ${mine}</span>`;
+}
+
+function renderRounds() {
+  const el = $("#rounds");
+  if (!el) return;
+  const rounds = [...S.room.rounds].reverse();
+  if (!rounds.length) {
+    el.innerHTML = `
+      <div class="qcard empty">
+        <div style="font-size:2.6rem" class="beat">🃏</div>
+        <p class="qtext" style="font-size:1.2rem">${isHost() ? "Draw one question, or deal a hand of 5 to ask over the evening 💫" : `Waiting for ${esc(S.room.hostName)} to draw a question…`}</p>
+      </div>`;
+    return;
+  }
+  const latestN = rounds[0].n;
+  el.innerHTML = rounds
+    .map((r) => {
+      const q = r.q;
+      const fresh = !S.seen.has(r.n);
+      const big = r.n === latestN;
+      const cls = q.chaos ? "chaos" : `cat-${q.category}`;
+      const s = scoreRound(r);
+      const votes = Object.values(r.votes || {});
+      const line = s.combined !== null ? reviewer2For(s.combined, r.n * 7 + Math.round(s.combined)) : null;
+      return `
+      <div class="qcard ${cls} ${big ? "" : "compact"} ${fresh ? "flip-in" : ""}">
+        <span class="sticker ${q.chaos ? "" : CAT_STICKER[q.category] || ""}">${q.chaos ? "⚡ CHAOS CARD" : `${CAT_EMOJI[q.category] || "❓"} ${esc(q.category)}`}</span>
+        <span class="num">#${r.n}</span>
+        <div class="qtext">${esc(q.text)}</div>
+        ${q.answer ? `<details class="answer-reveal" data-n="${r.n}" ${S.openAnswers.has(r.n) ? "open" : ""}><summary>🤫 There's a right answer. Tap to reveal</summary><div>✅ ${esc(q.answer)}</div></details>` : ""}
+        ${r.gist ? `<div class="gist-bubble" style="margin-top:16px"><span class="small muted" style="font-weight:700">Their answer, roughly:</span><br>${esc(r.gist)}</div>` : ""}
+        ${votes.length ? `
+          <div class="votes" style="margin-top:12px">${votes
+            .sort((a, b) => (b.host ? 1 : 0) - (a.host ? 1 : 0))
+            .map((v) => `<span class="vote-chip ${v.host ? "host" : ""}">${v.host ? "💘 " : ""}${esc(v.name)} <b>${v.score}</b> ${FACES[v.score]}</span>`)
+            .join("")}</div>
+          ${votes.filter((v) => v.note).map((v) => `<div class="vote-note">🗒️ <b>${esc(v.name)}:</b> ${esc(v.note)}</div>`).join("")}
+          ${line && big ? `<div class="reviewer2" style="margin-top:10px"><span class="av">🧐</span><div><b>Reviewer 2:</b> ${esc(line)}</div></div>` : ""}` : ""}
+        <div class="qfoot">
+          ${roundStatus(r)}
+          ${s.combined !== null ? `<span class="display" style="font-weight:800">${fmt(s.combined)}/10</span>` : ""}
+          <button class="btn sm ${myVote(r) === null ? "primary" : ""}" data-review="${r.n}">${myVote(r) === null ? (isHost() ? "Fill in" : "Rate") : "Edit"}</button>
+        </div>
+      </div>`;
+    })
+    .join("");
+  const hadAny = S.seen.size > 0;
+  rounds.forEach((r) => {
+    if (!S.seen.has(r.n) && hadAny && !isHost()) buzz(40);
+    S.seen.add(r.n);
   });
 }
 
@@ -710,124 +830,6 @@ function renderVibe() {
     <div class="small" style="font-weight:700" id="vibe-verdict">${emoji} ${esc(verdict)}</div>`;
 }
 
-function renderQuestion(animate) {
-  const el = $("#qwrap");
-  if (!el) return;
-  const round = S.room.round;
-  if (!round) {
-    el.innerHTML = `
-      <div class="qcard empty">
-        <div style="font-size:2.6rem" class="beat">🃏</div>
-        <p class="qtext" style="font-size:1.2rem">${isHost() ? "Draw your first question when the moment feels right 💫" : `Waiting for ${esc(S.room.hostName)} to draw a question…`}</p>
-      </div>`;
-    return;
-  }
-  const q = round.q;
-  const cls = q.chaos ? "chaos" : `cat-${q.category}`;
-  el.innerHTML = `
-    <div class="qcard ${cls} ${animate ? "flip-in" : ""}">
-      <span class="sticker ${q.chaos ? "" : CAT_STICKER[q.category] || ""}">${q.chaos ? "⚡ CHAOS CARD" : `${CAT_EMOJI[q.category] || "❓"} ${esc(q.category)}`}</span>
-      <span class="num">#${round.n}</span>
-      <div class="qtext">${esc(q.text)}</div>
-      ${q.answer ? `<details class="answer-reveal"><summary>🤫 There's a right answer. Tap to reveal</summary><div>✅ ${esc(q.answer)}</div></details>` : ""}
-    </div>`;
-  if (animate && !isHost()) buzz(60);
-}
-
-function renderGist() {
-  const el = $("#gist");
-  if (!el) return;
-  const g = S.room.round?.gist;
-  el.innerHTML = g ? `<div class="gist-bubble"><span class="small muted" style="font-weight:700">Their answer, roughly:</span><br>${esc(g)}</div>` : "";
-}
-
-function renderRoundInputs() {
-  const el = $("#round-inputs");
-  if (!el) return;
-  const round = S.room.round;
-  if (!round) {
-    el.innerHTML = "";
-    return;
-  }
-  const mine = S.myVotes[S.code + ":" + round.n] ?? myServerVote(round);
-  el.innerHTML = `
-    ${isHost() ? `
-      <div class="card">
-        <form id="gist-form" class="stack">
-          <h3>📝 What did they say?</h3>
-          <p class="small muted" style="margin:2px 0 0">Your reviewers can't hear, so give them the gist (sneakily).</p>
-          <div class="row">
-            <input class="input grow" id="gist-input" maxlength="200" placeholder="said ketchup, defended it with his life" value="${esc(round.gist || "")}" autocomplete="off" />
-            <button class="btn sm mint">Send</button>
-          </div>
-        </form>
-      </div>` : ""}
-    <div class="card pink rate" id="rate">
-      <h3>${isHost() ? "Your score" : "Rate this answer"}</h3>
-      <div class="rate-face" id="rate-face">${FACES[mine || 6]}</div>
-      <div class="rate-num"><span id="rate-num">${mine || 6}</span>/10 · <span id="rate-label">${FACE_LABELS[mine || 6]}</span></div>
-      <input type="range" min="1" max="10" step="1" value="${mine || 6}" class="slider" id="rate-slider" aria-label="Score" />
-      <button class="btn primary block" id="lock-btn">${mine ? `Change my score (${mine}) 💘` : "Lock it in 💘"}</button>
-    </div>`;
-
-  const slider = $("#rate-slider");
-  slider.oninput = () => {
-    const v = +slider.value;
-    $("#rate-num").textContent = v;
-    $("#rate-label").textContent = FACE_LABELS[v];
-    const face = $("#rate-face");
-    face.textContent = FACES[v];
-    face.classList.remove("pop");
-    void face.offsetWidth;
-    face.classList.add("pop");
-    buzz(8);
-  };
-  $("#lock-btn").onclick = (e) => {
-    const v = +slider.value;
-    send({ type: "vote", score: v });
-    S.myVotes[S.code + ":" + round.n] = v;
-    e.currentTarget.textContent = `Locked: ${v} — tap to change 💘`;
-    const rect = e.currentTarget.getBoundingClientRect();
-    burst(rect.left + rect.width / 2, rect.top, 12, v <= 3 ? ["💀", "🫠", "🚩"] : HEARTS);
-    if (v >= 9) confetti(25);
-  };
-  const gist = $("#gist-input");
-  if (gist) gist.onblur = sendGist;
-}
-
-function sendGist() {
-  const input = $("#gist-input");
-  if (!input || !S.room.round) return;
-  const text = input.value.trim();
-  const key = S.code + ":" + S.room.round.n;
-  if (text === (S.lastGist?.[key] ?? S.room.round.gist ?? "")) return;
-  S.lastGist = { [key]: text };
-  send({ type: "gist", text });
-  toast("Gist sent to the panel 📝");
-}
-
-function myServerVote(round) {
-  const key = isHost() ? "__host" : `crew:${store.get("name")}`;
-  return round.votes?.[key]?.score ?? null;
-}
-
-function renderVotes() {
-  const card = $("#votes-card");
-  if (!card) return;
-  const round = S.room.round;
-  const votes = Object.values(round?.votes || {});
-  card.hidden = !votes.length;
-  if (!votes.length) return;
-  const s = scoreRound(round);
-  $("#round-avg").textContent = `Her: ${fmt(s.host)} · Panel: ${fmt(s.crew)}`;
-  $("#votes").innerHTML = votes
-    .sort((a, b) => (b.host ? 1 : 0) - (a.host ? 1 : 0))
-    .map((v) => `<span class="vote-chip ${v.host ? "host" : ""}">${v.host ? "💘 " : ""}${esc(v.name)} <b>${v.score}</b> ${FACES[v.score]}</span>`)
-    .join("");
-  const line = reviewer2For(s.combined, round.n * 7 + Math.round(s.combined || 0));
-  $("#r2").innerHTML = line ? `<div class="reviewer2"><span class="av">🧐</span><div><b>Reviewer 2:</b> ${esc(line)}</div></div>` : "";
-}
-
 function renderFlags() {
   const el = $("#flags");
   if (!el) return;
@@ -845,6 +847,189 @@ function renderWhispers() {
     .join("");
 }
 
+// ---------- the review sheet: one question at a time, works for 1 or a whole queue
+function openSheet(ns) {
+  ns = ns.filter((n) => S.room.rounds.some((r) => r.n === n));
+  if (!ns.length) return toast("Nothing to review right now ✨");
+  closeSheet();
+  const el = document.createElement("div");
+  el.className = "overlay sheet-overlay";
+  el.innerHTML = `<div class="sheet card" role="dialog" aria-modal="true"></div>`;
+  document.body.appendChild(el);
+  el.addEventListener("click", (e) => {
+    if (e.target === el) closeSheet();
+  });
+  S.sheet = { el, queue: ns, i: 0, saved: 0, batch: ns.length > 1 };
+  renderSheetStep();
+}
+
+function closeSheet() {
+  S.sheet?.el.remove();
+  S.sheet = null;
+}
+
+function renderSheetStep() {
+  const sh = S.sheet;
+  if (!sh) return;
+  const box = $(".sheet", sh.el);
+  // skip anything that was discarded meanwhile
+  while (sh.i < sh.queue.length && !S.room.rounds.some((r) => r.n === sh.queue[sh.i])) sh.i++;
+  if (sh.i >= sh.queue.length) return finishSheet();
+  const r = S.room.rounds.find((x) => x.n === sh.queue[sh.i]);
+  const q = r.q;
+  const host = isHost();
+  const mine = myVote(r);
+  const v = mine || 6;
+  const last = sh.i === sh.queue.length - 1;
+  box.innerHTML = `
+    <div class="row spread">
+      <div class="dots">${sh.queue.map((_, i) => `<i class="${i < sh.i ? "done" : i === sh.i ? "now" : ""}"></i>`).join("")}</div>
+      <button class="icon-btn" id="sheet-close" aria-label="Close" style="width:36px;height:36px;font-size:1rem">✕</button>
+    </div>
+    <p class="small muted" style="font-weight:700;margin:10px 0 4px">${sh.batch ? `Question ${sh.i + 1} of ${sh.queue.length}` : `Question #${r.n}`} · ${q.chaos ? "⚡ Chaos" : `${CAT_EMOJI[q.category] || ""} ${esc(q.category)}`}</p>
+    <div class="qtext" style="font-size:1.35rem">${esc(q.text)}</div>
+    ${q.answer ? `<details class="answer-reveal"><summary>🤫 Reveal the right answer</summary><div>✅ ${esc(q.answer)}</div></details>` : ""}
+    ${host
+      ? `<label class="field" style="margin-top:14px"><span>📝 What did they say? (for your reviewers)</span>
+           <input class="input" id="sheet-gist" maxlength="200" value="${esc(r.gist || "")}" placeholder="said ketchup, defended it with his life" autocomplete="off" /></label>`
+      : r.gist
+        ? `<div class="gist-bubble" style="margin-top:18px"><span class="small muted" style="font-weight:700">Their answer, roughly:</span><br>${esc(r.gist)}</div>`
+        : `<p class="small muted" style="margin-top:14px">💬 No gist yet. Rate on vibes alone, or skip and come back later.</p>`}
+    <div class="rate" style="margin-top:12px">
+      <div class="rate-face" id="rate-face">${FACES[v]}</div>
+      <div class="rate-num"><span id="rate-num">${v}</span>/10 · <span id="rate-label">${FACE_LABELS[v]}</span></div>
+      <input type="range" min="1" max="10" step="1" value="${v}" class="slider" id="rate-slider" aria-label="Score" />
+    </div>
+    ${host ? "" : `<input class="input" id="sheet-note" maxlength="80" value="${esc(r.votes?.[myVoteKey()]?.note || "")}" placeholder="🗒️ Add a note for the report (optional)" autocomplete="off" />`}
+    <div class="sheet-meta small muted center" id="sheet-meta"></div>
+    <div class="row" style="margin-top:10px">
+      ${host && !Object.keys(r.votes).length ? `<button class="btn sm ghost" id="sheet-discard" title="Remove this question">🗑️ Didn't ask</button>` : `<button class="btn sm ghost" id="sheet-skip">Skip</button>`}
+      <button class="btn primary grow" id="sheet-save">${last ? (sh.batch ? "Finish 🎉" : "Lock it in 💘") : "Save & next →"}</button>
+    </div>`;
+  updateSheetMeta();
+
+  const slider = $("#rate-slider", box);
+  slider.oninput = () => {
+    const val = +slider.value;
+    $("#rate-num", box).textContent = val;
+    $("#rate-label", box).textContent = FACE_LABELS[val];
+    const face = $("#rate-face", box);
+    face.textContent = FACES[val];
+    face.classList.remove("pop");
+    void face.offsetWidth;
+    face.classList.add("pop");
+    buzz(8);
+  };
+  $("#sheet-close", box).onclick = closeSheet;
+  const skip = $("#sheet-skip", box);
+  if (skip) skip.onclick = () => nextSheetStep();
+  const discard = $("#sheet-discard", box);
+  if (discard)
+    discard.onclick = () => {
+      send({ type: "discard", n: r.n });
+      toast("Question binned 🗑️");
+      nextSheetStep();
+    };
+  $("#sheet-save", box).onclick = (e) => {
+    const val = +slider.value;
+    if (host) {
+      const gist = $("#sheet-gist", box).value.trim();
+      if (gist !== (r.gist || "")) send({ type: "gist", n: r.n, text: gist });
+    }
+    send({ type: "vote", n: r.n, score: val, quiet: sh.batch, note: $("#sheet-note", box)?.value.trim() || "" });
+    sh.saved++;
+    const rect = e.currentTarget.getBoundingClientRect();
+    burst(rect.left + rect.width / 2, rect.top, 10, val <= 3 ? ["💀", "🫠", "🚩"] : HEARTS);
+    if (val >= 9) confetti(20);
+    nextSheetStep();
+  };
+  if (host) setTimeout(() => $("#sheet-gist", box)?.focus({ preventScroll: true }), 50);
+}
+
+function nextSheetStep() {
+  if (!S.sheet) return;
+  S.sheet.i++;
+  renderSheetStep();
+}
+
+function updateSheetMeta() {
+  const el = S.sheet && $("#sheet-meta", S.sheet.el);
+  if (!el) return;
+  const r = S.room.rounds.find((x) => x.n === S.sheet.queue[S.sheet.i]);
+  const others = Object.values(r?.votes || {}).filter((v) => v.name !== S.me?.name || v.host !== isHost());
+  el.textContent = others.length ? `Already rated by ${others.map((v) => v.name).join(", ")}` : "";
+}
+
+function finishSheet() {
+  const sh = S.sheet;
+  closeSheet();
+  if (!sh?.saved) return;
+  if (sh.batch) {
+    confetti(40);
+    toast(isHost() ? `Filled in ${sh.saved} question${sh.saved === 1 ? "" : "s"}! Back to the date 💃` : `Reviewed ${sh.saved}! You're all caught up ✨`);
+    if (!isHost()) send({ type: "caughtup", count: sh.saved });
+  }
+  if (!isHost()) {
+    saveSnapshot();
+    $("#digest") && ($("#digest").innerHTML = "");
+  }
+}
+
+
+// ---------- "while you were away" digest (for reviewers who put their phone down)
+function snapshotKey() {
+  return `seen:${S.code}:${store.get("name")}`;
+}
+function saveSnapshot() {
+  if (!S.room || isHost() || S.room.status !== "live") return;
+  store.set(
+    snapshotKey(),
+    JSON.stringify({ rounds: S.room.rounds.length, maxN: Math.max(0, ...S.room.rounds.map((r) => r.n)), red: S.room.flags.red, green: S.room.flags.green, vibe: S.room.vibe, at: Date.now() })
+  );
+}
+function showDigest() {
+  const el = $("#digest");
+  if (!el || !S.room) return;
+  let snap = null;
+  try { snap = JSON.parse(store.get(snapshotKey()) || "null"); } catch {}
+  if (!snap) return saveSnapshot();
+  const r = S.room;
+  const fresh = r.rounds.filter((x) => x.n > snap.maxN).length;
+  const red = r.flags.red - snap.red;
+  const green = r.flags.green - snap.green;
+  const items = [];
+  if (fresh) items.push(`🃏 <b>${fresh}</b> new question${fresh === 1 ? "" : "s"}`);
+  if (red > 0) items.push(`🚩 <b>${red}</b> new red flag${red === 1 ? "" : "s"}${red >= 3 ? " (!!!)" : ""}`);
+  if (green > 0) items.push(`💚 <b>${green}</b> new green flag${green === 1 ? "" : "s"}`);
+  if (r.vibe !== null && snap.vibe !== null && Math.abs(r.vibe - snap.vibe) >= 0.1)
+    items.push(`${r.vibe > snap.vibe ? "📈" : "📉"} Rizz-o-meter <b>${fmt(snap.vibe)} → ${fmt(r.vibe)}</b>`);
+  if (!items.length) return;
+  const mins = Math.max(1, Math.round((Date.now() - snap.at) / 60000));
+  const pending = pendingForMe().length;
+  el.innerHTML = `
+    <div class="card digest">
+      <div class="row spread"><h3>👋 While you were away</h3><span class="small muted">${mins < 60 ? `${mins} min` : `${Math.round(mins / 60)} h`}</span></div>
+      <ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul>
+      <div class="row" style="margin-top:12px">
+        ${pending ? `<button class="btn primary grow" id="queue-btn">Catch up on ${pending} ▶</button>` : ""}
+        <button class="btn sm ghost" id="digest-ok">Got it</button>
+      </div>
+    </div>`;
+  $("#digest-ok", el).onclick = () => {
+    el.innerHTML = "";
+    saveSnapshot();
+  };
+}
+document.addEventListener("visibilitychange", () => {
+  if (S.view !== "live" || isHost()) return;
+  if (document.visibilityState === "hidden") {
+    if (!$("#digest")?.innerHTML) saveSnapshot();
+  } else showDigest();
+});
+window.addEventListener("pagehide", () => {
+  if (S.view === "live" && !isHost() && !$("#digest")?.innerHTML) saveSnapshot();
+});
+
 // ---------- host actions
 async function loadDeck() {
   if (S.deck?.length) return S.deck;
@@ -861,7 +1046,7 @@ async function loadDeck() {
   return S.deck;
 }
 
-async function drawQuestion(btn) {
+async function drawQuestions(count, btn) {
   btn.disabled = true;
   let deck;
   try {
@@ -871,43 +1056,57 @@ async function drawQuestion(btn) {
     return toast(err.status === 401 ? "Set the crew password on the home page 🔐" : err.message);
   }
   const r = S.room;
-  const asked = new Set([...r.history, ...(r.round ? [r.round] : [])].map((x) => x.q.text));
-  const lastWasChaos = r.round?.q?.chaos;
-  let q;
-  if (r.round && !lastWasChaos && Math.random() < 0.15) {
-    q = { id: null, text: pick(CHAOS), category: "Chaos", chaos: true };
-  } else {
-    let pool = deck.filter((d) => !asked.has(d.text));
-    if (!pool.length) {
-      pool = deck;
-      toast("You've asked everything! Reshuffling 🔁");
+  const asked = new Set(r.rounds.map((x) => x.q.text));
+  let pool = deck.filter((d) => !asked.has(d.text));
+  if (pool.length < count) {
+    pool = deck.filter((d) => !pool.includes(d)).concat(pool);
+    toast("You've asked nearly everything! Reshuffling 🔁");
+  }
+  const qs = [];
+  let chaosUsed = r.rounds[r.rounds.length - 1]?.q?.chaos || !r.rounds.length;
+  while (qs.length < count && pool.length) {
+    if (!chaosUsed && Math.random() < 0.15) {
+      qs.push({ id: null, text: pick(CHAOS), category: "Chaos", chaos: true });
+      chaosUsed = true;
+      continue;
     }
-    const d = pick(pool);
-    q = { id: d.id, text: d.text, category: d.category, chaos: false, answer: d.answer || null };
+    const i = Math.floor(Math.random() * pool.length);
+    const d = pool.splice(i, 1)[0];
+    qs.push({ id: d.id, text: d.text, category: d.category, chaos: false, answer: d.answer || null });
   }
 
-  // slot-machine shuffle
-  const wrap = $("#qwrap");
-  wrap.innerHTML = `<div class="qcard shuffling"><div class="qtext"></div></div>`;
-  const txt = $(".qtext", wrap);
-  const start = performance.now();
-  await new Promise((resolve) => {
-    const tick = () => {
-      txt.textContent = pick(deck).text;
-      if (performance.now() - start < 900) setTimeout(tick, 70);
-      else resolve();
-    };
-    tick();
-  });
-  send({ type: "draw", q });
-  buzz(30);
-  if (q.chaos) {
-    confetti(20, ["⚡", "🌪️", "🎲", "💥"]);
-    toast("⚡ CHAOS CARD! Do this together ⚡");
+  if (count === 1) {
+    // slot-machine shuffle on a placeholder card
+    const wrap = $("#rounds");
+    const ph = document.createElement("div");
+    ph.className = "qcard shuffling";
+    ph.innerHTML = `<div class="qtext"></div>`;
+    wrap.prepend(ph);
+    const txt = $(".qtext", ph);
+    const start = performance.now();
+    await new Promise((resolve) => {
+      const tick = () => {
+        txt.textContent = pick(deck).text;
+        if (performance.now() - start < 900) setTimeout(tick, 70);
+        else resolve();
+      };
+      tick();
+    });
+    ph.remove();
+  } else {
+    const rect = btn.getBoundingClientRect();
+    burst(rect.left + rect.width / 2, rect.top, 16, ["🃏", ...HEARTS]);
+    toast(`🃏 Dealt ${qs.length}. Ask them whenever, fill them in later`);
   }
-  btn.textContent = pick(DRAW_LABELS);
+  send({ type: "draw", qs });
+  buzz(30);
+  if (qs.some((q) => q.chaos)) {
+    confetti(20, ["⚡", "🌪️", "🎲", "💥"]);
+    toast("⚡ CHAOS CARD in there! Do it together ⚡");
+  }
+  if (btn.id === "draw-btn") btn.textContent = pick(DRAW_LABELS);
   btn.disabled = false;
-  S.rendered.n = "pending"; // force flip-in when the state comes back
+  window.scrollTo({ top: $("#rounds").offsetTop - 80, behavior: "smooth" });
 }
 
 function shareInvite() {
@@ -972,13 +1171,20 @@ function confirmEnd() {
       <div style="font-size:3rem">🏁</div>
       <h2>Publish the findings?</h2>
       <p class="muted">This ends the live review and puts the report card in the Hall of Fame.</p>
+      ${(() => {
+        const unrated = S.room.rounds.filter((r) => !Object.values(r.votes).some((v) => !v.host)).length;
+        const mine = pendingForMe().length;
+        return [
+          mine ? `<p class="small" style="font-weight:700">📝 You haven't scored ${mine} question${mine === 1 ? "" : "s"} yet.</p>` : "",
+          unrated ? `<p class="small" style="font-weight:700">⏳ ${unrated} question${unrated === 1 ? " has" : "s have"} no reviewer scores yet.</p>` : "",
+        ].join("");
+      })()}
       <button class="btn primary block" id="yes">Publish 📜💖</button>
       <button class="btn block" id="no">Not yet, it's going well 👀</button>
     </div>`;
   document.body.appendChild(o);
   $("#no", o).onclick = () => o.remove();
   $("#yes", o).onclick = () => {
-    sendGist();
     send({ type: "end" });
     o.remove();
   };
@@ -988,6 +1194,13 @@ function confirmEnd() {
 function onFx(m) {
   const meName = S.me?.name;
   switch (m.kind) {
+    case "draw":
+      if (!isHost()) toast(m.count > 1 ? `🃏 ${S.room?.hostName} dealt ${m.count} questions. Review them whenever!` : `🎲 New question from ${S.room?.hostName}`);
+      break;
+    case "caughtup":
+      if (m.name !== S.me?.name) toast(`✨ ${m.name} reviewed ${m.count} question${m.count === 1 ? "" : "s"} in one go`);
+      floater("📬", m.name);
+      break;
     case "join":
       if (m.name !== meName) toast(m.role === "host" ? `💘 ${m.name} is live` : `🔬 ${m.name} joined the review panel`);
       break;
@@ -1074,6 +1287,7 @@ function reportHTML(rep, { reportId } = {}) {
         <div class="display" style="font-weight:800;font-size:1.3rem">${fmt(r.combined)}</div>
       </div>
       <div class="bar"><i style="width:${(r.combined || 0) * 10}%"></i></div>
+      ${(r.votes || []).filter((v) => v.note).map((v) => `<div class="vote-note">🗒️ <b>${esc(v.name)}:</b> ${esc(v.note)}</div>`).join("")}
       <div class="small muted" style="margin-top:4px">Her: ${fmt(r.host)} · Panel: ${fmt(r.crew)} ${r.flags?.red ? `· ${"🚩".repeat(Math.min(5, r.flags.red))}` : ""} ${r.flags?.green ? `· ${"💚".repeat(Math.min(5, r.flags.green))}` : ""}</div>
     </div>`;
   return `
