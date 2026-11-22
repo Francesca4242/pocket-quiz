@@ -4,7 +4,7 @@
 
 You go on a date and draw strange questions at random. Your date answers, and your crew rates every answer **live from their own phones**. At the end, the date gets a peer-review report card and joins the Hall of Fame.
 
-Runs entirely on **Cloudflare**: Workers (app + API), Durable Objects (live rooms over WebSockets), D1 (question deck + Hall of Fame) and Workers Static Assets (the frontend).
+Runs entirely on **Cloudflare Workers**: the Worker serves the app and API, one Durable Object per date runs the live room over WebSockets, and a `Library` Durable Object (with its built-in SQLite) stores the question deck and Hall of Fame. The only permission needed is **Workers Scripts: Edit**.
 
 ## How a date works
 
@@ -35,15 +35,15 @@ Runs entirely on **Cloudflare**: Workers (app + API), Durable Objects (live room
 Every push to `main` deploys via GitHub Actions (`.github/workflows/deploy.yml`). It:
 
 1. finds your Cloudflare account,
-2. creates the `pocket-quiz-db` D1 database if it doesn't exist,
-3. applies migrations (which seed ~38 starter questions),
-4. deploys the Worker to `https://pocket-quiz.<your-subdomain>.workers.dev`.
+2. deploys the Worker to `https://pocket-quiz.<your-subdomain>.workers.dev`.
+
+The question deck seeds itself with ~42 starter questions the first time it's used.
 
 **Repo secrets** (Settings → Secrets and variables → Actions):
 
 | Secret | Required | What |
 |---|---|---|
-| `CLOUDFLARE_API_TOKEN` | ✅ | Token with **Workers Scripts: Edit**, **D1: Edit** and **Account Settings: Read** permissions (the *Edit Cloudflare Workers* template plus D1 works) |
+| `CLOUDFLARE_API_TOKEN` | ✅ | Token with **Workers Scripts: Edit** and **Account Settings: Read** (the *Edit Cloudflare Workers* template works) |
 | `CLOUDFLARE_ACCOUNT_ID` | optional | Only needed if your token can see more than one account |
 | `CREW_PASSWORD` | optional | Locks the deck, Hall of Fame and starting dates behind a password. Friends joining with a room code don't need it |
 
@@ -57,10 +57,9 @@ npm run dev        # http://localhost:8787
 ## Where things live
 
 ```
-src/index.js            Worker API + Room Durable Object (live state, scoring, reports)
-public/                 Frontend: index.html, styles.css, app.js (no build step)
-migrations/             D1 schema + starter question deck
-scripts/ensure-d1.mjs   Creates the D1 database in CI and wires its id into wrangler.jsonc
+src/index.js   Worker API, Room Durable Object (live dates), Library Durable Object (deck + Hall of Fame)
+src/seed.js    Starter question deck
+public/        Frontend: index.html, styles.css, app.js (no build step)
 ```
 
-Live rooms delete themselves 48 hours after creation. Reports are kept in D1.
+Live rooms delete themselves 48 hours after creation. Reports stay in the Hall of Fame forever.

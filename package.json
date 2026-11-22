@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler d1 migrations apply pocket-quiz-db --local && wrangler dev",
-    "deploy": "node scripts/ensure-d1.mjs && wrangler d1 migrations apply pocket-quiz-db --remote && wrangler deploy"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"

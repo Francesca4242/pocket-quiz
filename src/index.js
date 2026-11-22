@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { SEED_QUESTIONS } from "./seed.js";
 
 const CATEGORIES = ["Weird", "Hypothetical", "Deep-ish", "Chaos"];
 const REACTIONS = ["😂", "😍", "🤨", "💀", "🔥", "🥹", "😬", "👀"];
@@ -17,6 +18,8 @@ function isCrew(req, env) {
   if (!env.CREW_PASSWORD) return true;
   return req.headers.get("x-crew-pass") === env.CREW_PASSWORD;
 }
+
+const library = (env) => env.LIBRARY.get(env.LIBRARY.idFromName("main"));
 
 function makeCode() {
   const bytes = crypto.getRandomValues(new Uint8Array(4));
@@ -73,30 +76,18 @@ export default {
       if (!isCrew(req, env)) return json({ error: "Wrong crew password" }, 401);
 
       if (path === "/api/questions" && req.method === "GET") {
-        const { results } = await env.DB.prepare(
-          "SELECT * FROM questions ORDER BY created_at DESC, id DESC"
-        ).all();
-        return json(results);
+        return json(await library(env).listQuestions());
       }
 
       if (path === "/api/questions" && req.method === "POST") {
         const body = await req.json();
-        const text = clampStr(body.text, 300);
-        const category = CATEGORIES.includes(body.category) ? body.category : "Weird";
-        const author = clampStr(body.author, 40) || "The Crew";
-        const answer = clampStr(body.answer, 200) || null;
-        if (text.length < 5) return json({ error: "Question is too short" }, 400);
-        const row = await env.DB.prepare(
-          "INSERT INTO questions (text, category, author, answer) VALUES (?, ?, ?, ?) RETURNING *"
-        )
-          .bind(text, category, author, answer)
-          .first();
-        return json(row, 201);
+        if (clampStr(body.text, 300).length < 5) return json({ error: "Question is too short" }, 400);
+        return json(await library(env).addQuestion(body), 201);
       }
 
       const qMatch = path.match(/^\/api\/questions\/(\d+)$/);
       if (qMatch && req.method === "DELETE") {
-        await env.DB.prepare("DELETE FROM questions WHERE id = ?").bind(+qMatch[1]).run();
+        await library(env).deleteQuestion(+qMatch[1]);
         return json({ ok: true });
       }
 
@@ -117,20 +108,17 @@ export default {
       }
 
       if (path === "/api/dates" && req.method === "GET") {
-        const { results } = await env.DB.prepare(
-          "SELECT id, code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, created_at FROM dates ORDER BY score DESC, created_at DESC LIMIT 100"
-        ).all();
-        return json(results);
+        return json(await library(env).listDates());
       }
 
       const dMatch = path.match(/^\/api\/dates\/(\d+)$/);
       if (dMatch && req.method === "GET") {
-        const row = await env.DB.prepare("SELECT * FROM dates WHERE id = ?").bind(+dMatch[1]).first();
+        const row = await library(env).getDate(+dMatch[1]);
         if (!row) return json({ error: "Not found" }, 404);
-        return json({ ...row, report: JSON.parse(row.report) });
+        return json(row);
       }
       if (dMatch && req.method === "DELETE") {
-        await env.DB.prepare("DELETE FROM dates WHERE id = ?").bind(+dMatch[1]).run();
+        await library(env).deleteDate(+dMatch[1]);
         return json({ ok: true });
       }
 
@@ -323,12 +311,8 @@ export class Room extends DurableObject {
       case "suggest": {
         const text = clampStr(msg.text, 300);
         if (text.length < 5) return;
-        const category = CATEGORIES.includes(msg.category) ? msg.category : "Weird";
-        const answer = clampStr(msg.answer, 200) || null;
         try {
-          await this.env.DB.prepare("INSERT INTO questions (text, category, author, answer) VALUES (?, ?, ?, ?)")
-            .bind(text, category, me.name, answer)
-            .run();
+          await library(this.env).addQuestion({ text, category: msg.category, author: me.name, answer: msg.answer });
         } catch {
           return this.send(ws, { type: "fx", kind: "suggest-failed" });
         }
@@ -401,39 +385,7 @@ export class Room extends DurableObject {
   }
 
   async persistReport(report) {
-    const db = this.env.DB;
-    const stmts = [];
-    for (const r of report.rounds) {
-      if (r.q.id && r.combined !== null) {
-        stmts.push(
-          db
-            .prepare(
-              "UPDATE questions SET times_asked = times_asked + 1, score_total = score_total + ?, score_count = score_count + 1 WHERE id = ?"
-            )
-            .bind(r.combined, r.q.id)
-        );
-      } else if (r.q.id) {
-        stmts.push(db.prepare("UPDATE questions SET times_asked = times_asked + 1 WHERE id = ?").bind(r.q.id));
-      }
-    }
-    if (stmts.length) await db.batch(stmts);
-    const row = await db
-      .prepare(
-        "INSERT INTO dates (code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, report) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"
-      )
-      .bind(
-        report.code,
-        report.dateName,
-        report.hostName,
-        report.score ?? 0,
-        `${report.emoji} ${report.verdict}`,
-        report.flags.red,
-        report.flags.green,
-        report.rounds.length,
-        JSON.stringify(report)
-      )
-      .first();
-    return row.id;
+    return library(this.env).recordDate(report);
   }
 
   async webSocketClose(ws) {
@@ -455,5 +407,117 @@ export class Room extends DurableObject {
     }
     await this.ctx.storage.deleteAll();
     this.room = null;
+  }
+}
+
+// ---------- Library: the question deck + Hall of Fame (one Durable Object, built-in SQLite) ----------
+export class Library extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => this.migrate());
+  }
+
+  migrate() {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS questions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Weird',
+        author TEXT NOT NULL DEFAULT 'The Crew',
+        answer TEXT,
+        times_asked INTEGER NOT NULL DEFAULT 0,
+        score_total REAL NOT NULL DEFAULT 0,
+        score_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS dates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT NOT NULL,
+        date_name TEXT NOT NULL,
+        host_name TEXT NOT NULL,
+        score REAL NOT NULL,
+        verdict TEXT NOT NULL,
+        red_flags INTEGER NOT NULL DEFAULT 0,
+        green_flags INTEGER NOT NULL DEFAULT 0,
+        rounds INTEGER NOT NULL DEFAULT 0,
+        report TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+    `);
+    const seeded = this.sql.exec("SELECT value FROM meta WHERE key = 'seeded'").toArray().length;
+    if (!seeded) {
+      const now = Math.floor(Date.now() / 1000);
+      SEED_QUESTIONS.forEach(([text, category, author, answer], i) =>
+        this.sql.exec(
+          "INSERT INTO questions (text, category, author, answer, created_at) VALUES (?, ?, ?, ?, ?)",
+          text, category, author, answer ?? null, now - SEED_QUESTIONS.length + i
+        )
+      );
+      this.sql.exec("INSERT INTO meta (key, value) VALUES ('seeded', '1')");
+    }
+  }
+
+  listQuestions() {
+    return this.sql.exec("SELECT * FROM questions ORDER BY created_at DESC, id DESC").toArray();
+  }
+
+  addQuestion({ text, category, author, answer }) {
+    text = clampStr(text, 300);
+    if (text.length < 5) throw new Error("Question is too short");
+    category = CATEGORIES.includes(category) ? category : "Weird";
+    author = clampStr(author, 40) || "The Crew";
+    answer = clampStr(answer, 200) || null;
+    return this.sql
+      .exec(
+        "INSERT INTO questions (text, category, author, answer, created_at) VALUES (?, ?, ?, ?, ?) RETURNING *",
+        text, category, author, answer, Math.floor(Date.now() / 1000)
+      )
+      .one();
+  }
+
+  deleteQuestion(id) {
+    this.sql.exec("DELETE FROM questions WHERE id = ?", id);
+    return true;
+  }
+
+  listDates() {
+    return this.sql
+      .exec(
+        "SELECT id, code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, created_at FROM dates ORDER BY score DESC, created_at DESC LIMIT 100"
+      )
+      .toArray();
+  }
+
+  getDate(id) {
+    const row = this.sql.exec("SELECT * FROM dates WHERE id = ?", id).toArray()[0];
+    return row ? { ...row, report: JSON.parse(row.report) } : null;
+  }
+
+  deleteDate(id) {
+    this.sql.exec("DELETE FROM dates WHERE id = ?", id);
+    return true;
+  }
+
+  recordDate(report) {
+    for (const r of report.rounds) {
+      if (!r.q.id) continue;
+      if (r.combined !== null) {
+        this.sql.exec(
+          "UPDATE questions SET times_asked = times_asked + 1, score_total = score_total + ?, score_count = score_count + 1 WHERE id = ?",
+          r.combined, r.q.id
+        );
+      } else {
+        this.sql.exec("UPDATE questions SET times_asked = times_asked + 1 WHERE id = ?", r.q.id);
+      }
+    }
+    return this.sql
+      .exec(
+        "INSERT INTO dates (code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, report, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        report.code, report.dateName, report.hostName, report.score ?? 0, `${report.emoji} ${report.verdict}`,
+        report.flags.red, report.flags.green, report.rounds.length, JSON.stringify(report), Math.floor(Date.now() / 1000)
+      )
+      .one().id;
   }
 }
