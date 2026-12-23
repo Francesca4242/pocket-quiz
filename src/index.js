@@ -4,8 +4,42 @@ import { SEED_QUESTIONS, SEED_QUESTIONS_V2 } from "./seed.js";
 const CATEGORIES = ["Weird", "Hypothetical", "Deep-ish", "Chaos"];
 const REACTIONS = ["😂", "😍", "🤨", "💀", "🔥", "🥹", "😬", "👀"];
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-const MAX_ROUNDS = 80;
-const ROOM_TTL_MS = 1000 * 60 * 60 * 48; // live rooms tidy themselves up after 2 days
+const MAX_ROUNDS = 120;
+
+// ---------- the book review (written by the person on the date)
+export const REVIEW_SCALES = ["bread", "retriever", "villain", "mum", "zombie", "textback", "totebag", "ducks", "karaoke", "map"];
+export const REVIEW_CHOICES = {
+  genre: ["Romcom", "Slow burn", "Thriller", "Cosy mystery", "Horror", "Fantasy epic", "Self-help", "IKEA instructions", "Choose your own adventure", "Tragedy"],
+  shelf: ["Re-reading immediately", "Lending to a friend", "Did not finish", "Charity shop donation", "Burn after reading"],
+  bestRead: ["On a beach", "In the bath", "At 3am", "On a long train", "Never"],
+  cover: ["Better than the cover", "Exactly as advertised", "Should've judged it by the cover"],
+};
+function cleanReview(raw = {}) {
+  const pickFrom = (list, v) => (list.includes(v) ? v : null);
+  const stars = Math.round(Number(raw.stars));
+  const scales = {};
+  for (const k of REVIEW_SCALES) {
+    const v = Math.round(Number(raw.scales?.[k]));
+    if (v >= 1 && v <= 5) scales[k] = v;
+  }
+  const list = (v, n, len) =>
+    (Array.isArray(v) ? v : String(v ?? "").split(/\n|,/)).map((x) => clampStr(x, len)).filter(Boolean).slice(0, n);
+  return {
+    title: clampStr(raw.title, 60),
+    stars: stars >= 1 && stars <= 5 ? stars : null,
+    genre: pickFrom(REVIEW_CHOICES.genre, raw.genre),
+    shelf: pickFrom(REVIEW_CHOICES.shelf, raw.shelf),
+    bestRead: pickFrom(REVIEW_CHOICES.bestRead, raw.bestRead),
+    cover: pickFrom(REVIEW_CHOICES.cover, raw.cover),
+    quote: clampStr(raw.quote, 140),
+    blurb: clampStr(raw.blurb, 600),
+    notes: list(raw.notes, 8, 120),
+    warnings: list(raw.warnings, 8, 40),
+    fansOf: clampStr(raw.fansOf, 80),
+    scales,
+    updatedAt: Date.now(),
+  };
+}
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -142,11 +176,70 @@ export class Room extends DurableObject {
       delete r.history;
       delete r.round;
     }
+    if (r && r.status !== "live") {
+      // dates never close any more
+      r.status = "live";
+      delete r.report;
+    }
     return this.room;
   }
 
   async save() {
     await this.ctx.storage.put("room", this.room);
+    await this.sync();
+  }
+
+  // Push the latest report (and question stats) to the Library so the Hall of Fame is always current
+  async sync() {
+    const room = this.room;
+    if (!room?.reportId) return;
+    const deltas = [];
+    for (const r of room.rounds) {
+      if (!r.q.id) continue;
+      const cur = scoreRound(r).combined;
+      const prev = r.statsCombined ?? null;
+      if (cur === prev) continue;
+      deltas.push({ id: r.q.id, total: (cur ?? 0) - (prev ?? 0), count: (cur !== null ? 1 : 0) - (prev !== null ? 1 : 0) });
+      r.statsCombined = cur;
+    }
+    try {
+      await library(this.env).updateDate(room.reportId, this.buildReport(), room.hostKey, deltas);
+      if (deltas.length) await this.ctx.storage.put("room", room);
+    } catch (e) {
+      console.error("sync failed", e);
+    }
+  }
+
+  // Rebuild a room from its Hall of Fame record (rooms used to expire after 2 days)
+  async restore(code) {
+    const row = await library(this.env).getDateByCode(code);
+    if (!row) return null;
+    const rep = row.report || {};
+    const rounds = (rep.rounds || []).map((r) => ({
+      n: r.n,
+      q: r.q,
+      gist: r.gist || "",
+      votes: Object.fromEntries((r.votes || []).map((v) => [v.host ? "__host" : `crew:${v.name}`, v])),
+      flags: r.flags || { red: 0, green: 0 },
+      statsCombined: r.combined ?? null,
+      startedAt: 0,
+    }));
+    this.room = {
+      code,
+      hostName: row.host_name,
+      dateName: row.date_name,
+      hostKey: row.host_key || null, // null = the first host device to connect claims it
+      createdAt: row.created_at * 1000,
+      status: "live",
+      rounds,
+      nextN: Math.max(0, ...rounds.map((r) => r.n)) + 1,
+      flags: rep.flags || { red: 0, green: 0 },
+      reactions: rep.reactions || 0,
+      review: rep.review || null,
+      reportId: row.id,
+    };
+    await this.ctx.storage.put("room", this.room);
+    return this.room;
   }
 
   people() {
@@ -158,6 +251,7 @@ export class Room extends DurableObject {
     const people = this.people();
     return {
       ...rest,
+      claimable: !hostKey,
       vibe: vibe(this.room),
       online: people.map((p) => ({ name: p.name, role: p.role })),
     };
@@ -190,6 +284,7 @@ export class Room extends DurableObject {
     if (url.pathname === "/init") {
       if (await this.load()) return json({ error: "exists" }, 409);
       const { code, hostName, dateName } = await req.json();
+      if (await library(this.env).getDateByCode(code)) return json({ error: "exists" }, 409);
       this.room = {
         code,
         hostName,
@@ -201,15 +296,18 @@ export class Room extends DurableObject {
         nextN: 1,
         flags: { red: 0, green: 0 },
         reactions: 0,
-        report: null,
+        review: null,
         reportId: null,
       };
-      await this.save();
-      await this.ctx.storage.setAlarm(Date.now() + ROOM_TTL_MS);
-      return json({ code, hostKey: this.room.hostKey });
+      this.room.reportId = await library(this.env).createDate(this.buildReport(), this.room.hostKey);
+      await this.ctx.storage.put("room", this.room);
+      await this.ctx.storage.deleteAlarm();
+      return json({ code, hostKey: this.room.hostKey, reportId: this.room.reportId });
     }
 
-    const room = await this.load();
+    let room = await this.load();
+    const code = url.pathname.match(/\/rooms\/([A-Z]{4})\//)?.[1];
+    if (!room && code) room = await this.restore(code);
     if (!room) return json({ error: "No date with that code 💔" }, 404);
 
     if (url.pathname.endsWith("/state")) return json(this.publicRoom());
@@ -218,6 +316,10 @@ export class Room extends DurableObject {
 
     const name = clampStr(url.searchParams.get("name"), 24) || "Anon";
     const key = url.searchParams.get("key");
+    if (key && !room.hostKey && url.searchParams.get("claim") === "1") {
+      room.hostKey = key; // reopened old date: the host's phone takes it back
+      await this.save();
+    }
     const role = key && key === room.hostKey ? "host" : "crew";
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -279,6 +381,7 @@ export class Room extends DurableObject {
           });
         }
         await this.save();
+        await library(this.env).bumpAsked(qs.map((q) => q.id).filter(Number.isInteger), 1).catch(() => {});
         this.broadcast({ type: "fx", kind: "draw", count: qs.length });
         this.broadcastState();
         return;
@@ -289,6 +392,7 @@ export class Room extends DurableObject {
         if (!r || Object.keys(r.votes).length) return;
         room.rounds = room.rounds.filter((x) => x !== r);
         await this.save();
+        if (r.q.id) await library(this.env).bumpAsked([r.q.id], -1).catch(() => {});
         this.broadcastState();
         return;
       }
@@ -362,17 +466,11 @@ export class Room extends DurableObject {
         this.broadcast({ type: "fx", kind: "sos-ack", name: me.name }, (p) => p.role === "host");
         return;
       }
-      case "end": {
+      case "review": {
         if (!isHost) return;
-        room.status = "ended";
-        room.report = this.buildReport();
-        try {
-          room.reportId = await this.persistReport(room.report);
-        } catch (e) {
-          room.reportError = e.message;
-        }
+        room.review = cleanReview(msg.review);
         await this.save();
-        this.broadcast({ type: "fx", kind: "ended" });
+        this.broadcast({ type: "fx", kind: "review" });
         this.broadcastState();
         return;
       }
@@ -412,12 +510,10 @@ export class Room extends DurableObject {
       reactions: room.reactions,
       crew: [...voters],
       minutes: Math.max(1, Math.round((Date.now() - room.createdAt) / 60000)),
-      endedAt: Date.now(),
+      review: room.review || null,
+      live: true,
+      updatedAt: Date.now(),
     };
-  }
-
-  async persistReport(report) {
-    return library(this.env).recordDate(report);
   }
 
   async webSocketClose(ws) {
@@ -432,13 +528,7 @@ export class Room extends DurableObject {
   }
 
   async alarm() {
-    for (const ws of this.ctx.getWebSockets()) {
-      try {
-        ws.close(1000, "Room expired");
-      } catch {}
-    }
-    await this.ctx.storage.deleteAll();
-    this.room = null;
+    // Rooms used to delete themselves after 48 hours. Dates now stay open forever.
   }
 }
 
@@ -478,6 +568,11 @@ export class Library extends DurableObject {
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     `);
+    // columns added when dates stopped closing
+    const cols = this.sql.exec("PRAGMA table_info(dates)").toArray().map((c) => c.name);
+    if (!cols.includes("host_key")) this.sql.exec("ALTER TABLE dates ADD COLUMN host_key TEXT");
+    if (!cols.includes("updated_at")) this.sql.exec("ALTER TABLE dates ADD COLUMN updated_at INTEGER");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS dates_code ON dates(code)");
     // Seed batches are added once each, so new starter questions reach existing decks
     // without duplicating or touching anything already there.
     const batches = [SEED_QUESTIONS, SEED_QUESTIONS_V2];
@@ -525,15 +620,42 @@ export class Library extends DurableObject {
 
   listDates() {
     return this.sql
-      .exec(
-        "SELECT id, code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, created_at FROM dates ORDER BY score DESC, created_at DESC LIMIT 100"
-      )
-      .toArray();
+      .exec("SELECT * FROM dates ORDER BY score DESC, COALESCE(updated_at, created_at) DESC LIMIT 200")
+      .toArray()
+      .map((row) => {
+        const rep = safeJSON(row.report);
+        const rv = rep.review || {};
+        return {
+          id: row.id,
+          code: row.code,
+          date_name: row.date_name,
+          host_name: row.host_name,
+          score: row.score < 0 ? null : row.score,
+          verdict: row.verdict,
+          red_flags: row.red_flags,
+          green_flags: row.green_flags,
+          rounds: row.rounds,
+          created_at: row.created_at,
+          updated_at: row.updated_at || row.created_at,
+          review: rep.review ? { stars: rv.stars, shelf: rv.shelf, genre: rv.genre, title: rv.title } : null,
+        };
+      });
+  }
+
+  publicRow(row) {
+    if (!row) return null;
+    const { host_key, ...rest } = row;
+    return { ...rest, score: row.score < 0 ? null : row.score, report: safeJSON(row.report) };
   }
 
   getDate(id) {
-    const row = this.sql.exec("SELECT * FROM dates WHERE id = ?", id).toArray()[0];
-    return row ? { ...row, report: JSON.parse(row.report) } : null;
+    return this.publicRow(this.sql.exec("SELECT * FROM dates WHERE id = ?", id).toArray()[0]);
+  }
+
+  // internal: used by rooms to rebuild themselves (includes the host key)
+  getDateByCode(code) {
+    const row = this.sql.exec("SELECT * FROM dates WHERE code = ? ORDER BY id DESC LIMIT 1", code).toArray()[0];
+    return row ? { ...row, report: safeJSON(row.report) } : null;
   }
 
   deleteDate(id) {
@@ -541,24 +663,47 @@ export class Library extends DurableObject {
     return true;
   }
 
-  recordDate(report) {
-    for (const r of report.rounds) {
-      if (!r.q.id) continue;
-      if (r.combined !== null) {
-        this.sql.exec(
-          "UPDATE questions SET times_asked = times_asked + 1, score_total = score_total + ?, score_count = score_count + 1 WHERE id = ?",
-          r.combined, r.q.id
-        );
-      } else {
-        this.sql.exec("UPDATE questions SET times_asked = times_asked + 1 WHERE id = ?", r.q.id);
-      }
-    }
+  row(report) {
+    return [
+      report.code, report.dateName, report.hostName, report.score ?? -1, `${report.emoji} ${report.verdict}`,
+      report.flags.red, report.flags.green, report.rounds.length, JSON.stringify(report), Math.floor(Date.now() / 1000),
+    ];
+  }
+
+  createDate(report, hostKey) {
+    const now = Math.floor(Date.now() / 1000);
     return this.sql
       .exec(
-        "INSERT INTO dates (code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, report, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-        report.code, report.dateName, report.hostName, report.score ?? 0, `${report.emoji} ${report.verdict}`,
-        report.flags.red, report.flags.green, report.rounds.length, JSON.stringify(report), Math.floor(Date.now() / 1000)
+        "INSERT INTO dates (code, date_name, host_name, score, verdict, red_flags, green_flags, rounds, report, updated_at, host_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        ...this.row(report), hostKey, now
       )
       .one().id;
+  }
+
+  updateDate(id, report, hostKey, deltas = []) {
+    this.sql.exec(
+      "UPDATE dates SET code = ?, date_name = ?, host_name = ?, score = ?, verdict = ?, red_flags = ?, green_flags = ?, rounds = ?, report = ?, updated_at = ?, host_key = COALESCE(?, host_key) WHERE id = ?",
+      ...this.row(report), hostKey ?? null, id
+    );
+    for (const d of deltas) {
+      this.sql.exec(
+        "UPDATE questions SET score_total = score_total + ?, score_count = MAX(0, score_count + ?) WHERE id = ?",
+        d.total, d.count, d.id
+      );
+    }
+    return true;
+  }
+
+  bumpAsked(ids, by) {
+    for (const id of ids) this.sql.exec("UPDATE questions SET times_asked = MAX(0, times_asked + ?) WHERE id = ?", by, id);
+    return true;
+  }
+}
+
+function safeJSON(s) {
+  try {
+    return JSON.parse(s) || {};
+  } catch {
+    return {};
   }
 }

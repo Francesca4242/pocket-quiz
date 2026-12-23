@@ -249,6 +249,16 @@ document.addEventListener("pointermove", (e) => {
   setTimeout(() => el.remove(), 800);
 });
 
+function myDates() {
+  try { return JSON.parse(store.get("mydates") || "[]"); } catch { return []; }
+}
+function rememberMyDate(code, dateName) {
+  const list = myDates().filter((d) => d.code !== code);
+  const prev = myDates().find((d) => d.code === code);
+  list.unshift({ code, dateName: dateName || prev?.dateName || "", at: Date.now() });
+  store.set("mydates", JSON.stringify(list.slice(0, 30)));
+}
+
 // ---------------------------------------------------------------- router
 const S = {
   view: null,
@@ -271,6 +281,7 @@ const S = {
 function teardown() {
   S.code = null;
   clearTimeout(S.retry);
+  clearInterval(S.poll);
   if (S.ws) {
     S.ws.onclose = null;
     try { S.ws.close(); } catch {}
@@ -369,6 +380,7 @@ function viewHome() {
           <button class="btn lilac block">Join 💘</button>
         </form>
       </div>
+      <div id="my-dates"></div>
       <div class="tile-grid">
         <a class="tile" href="#/deck" style="background:#fff0b8"><div class="emoji">🃏</div><h3>Question deck</h3><p class="small muted" style="margin:4px 0 0">Write strange questions</p></a>
         <a class="tile" href="#/fame" style="background:var(--mint-soft)"><div class="emoji">🏆</div><h3>Hall of Fame</h3><p class="small muted" style="margin:4px 0 0">Every date, ranked</p></a>
@@ -391,6 +403,7 @@ function viewHome() {
     f.dateName.value = pick(DATE_NAMES);
   };
   bindPass(viewHome);
+  renderMyDates();
 
   $("#start-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -405,6 +418,7 @@ function viewHome() {
         body: JSON.stringify({ hostName: f.hostName.value, dateName: f.dateName.value }),
       });
       store.set("host:" + code, hostKey);
+      rememberMyDate(code);
       confetti(30);
       location.hash = `#/host/${code}`;
     } catch (err) {
@@ -427,22 +441,33 @@ function viewHome() {
   };
 }
 
+function renderMyDates() {
+  const el = $("#my-dates");
+  const mine = myDates();
+  if (!el || !mine.length) return;
+  if (mine.some((d) => !d.dateName) && !renderMyDates.filled) {
+    renderMyDates.filled = true;
+    api("/api/dates")
+      .then((rows) => {
+        const list = myDates().map((d) => ({ ...d, dateName: d.dateName || rows.find((r) => r.code === d.code)?.date_name || "" }));
+        store.set("mydates", JSON.stringify(list));
+        if (S.view === "home") renderMyDates();
+      })
+      .catch(() => {});
+  }
+  el.innerHTML = `
+    <div class="card mint">
+      <h2>Your dates 💘</h2>
+      <p class="small muted" style="margin:4px 0 8px">They never close. Jump back in any time.</p>
+      ${mine.slice(0, 8).map((d) => `<a class="fame-item" href="#/host/${esc(d.code)}"><div class="medal">💌</div><div class="grow"><div class="display" style="font-weight:800">${esc(d.dateName || d.code)}</div><div class="small muted">Code ${esc(d.code)} · ${timeAgo(d.at / 1000)}</div></div><span class="btn sm">Open ▶</span></a>`).join("")}
+    </div>`;
+}
+
 // ---------------------------------------------------------------- LIVE (host + crew)
 async function viewLive(code, role) {
   S.view = "live";
   S.code = code;
   S.role = role;
-
-  if (role === "host" && !store.get("host:" + code)) {
-    app.innerHTML = `
-      <div class="card center stack" style="margin-top:40px">
-        <div style="font-size:3rem">🕵️</div>
-        <h2>You're not the host on this device</h2>
-        <p class="muted">Only the phone that started this date can run it.</p>
-        <a class="btn lilac" href="#/room/${esc(code)}">Join as a reviewer instead</a>
-      </div>`;
-    return;
-  }
 
   if (role === "crew" && !store.get("name")) {
     app.innerHTML = `
@@ -475,6 +500,22 @@ async function viewLive(code, role) {
     return;
   }
   if (S.code !== code) return;
+  if (role === "host" && !store.get("host:" + code)) {
+    if (S.room.claimable) {
+      // an old date reopened: this phone becomes the host
+      store.set("host:" + code, crypto.randomUUID?.() || String(Math.random()).slice(2) + Date.now());
+    } else {
+      app.innerHTML = `
+        <div class="card center stack" style="margin-top:40px">
+          <div style="font-size:3rem">🕵️</div>
+          <h2>You're not the host on this device</h2>
+          <p class="muted">Only the phone that started this date can run it.</p>
+          <a class="btn lilac" href="#/room/${esc(code)}">Join as a reviewer instead</a>
+        </div>`;
+      return;
+    }
+  }
+  if (role === "host") rememberMyDate(code, S.room.dateName);
   renderLive();
   connect(code, role);
 }
@@ -483,7 +524,10 @@ function connect(code, role) {
   const params = new URLSearchParams({
     name: role === "host" ? S.room?.hostName || store.get("hostName") || "Host" : store.get("name") || "Anon",
   });
-  if (role === "host") params.set("key", store.get("host:" + code) || "");
+  if (role === "host") {
+    params.set("key", store.get("host:" + code) || "");
+    if (S.room?.claimable) params.set("claim", "1");
+  }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/api/rooms/${code}/ws?${params}`);
   S.ws = ws;
@@ -553,16 +597,6 @@ function updateLive() {
   const body = $("#live-body");
   if (!r || !body) return;
 
-  if (r.status === "ended") {
-    closeSheet();
-    if (!S.rendered.ended) {
-      S.rendered.ended = true;
-      body.innerHTML = r.report ? reportHTML(r.report, { reportId: r.reportId }) : `<p>Review closed.</p>`;
-      bindReport(r.report, r.reportId);
-    }
-    return;
-  }
-
   if (!S.rendered.skeleton) {
     body.innerHTML = liveSkeleton();
     S.rendered.skeleton = true;
@@ -576,6 +610,7 @@ function updateLive() {
   renderQueueBanner();
   renderRounds();
   renderFlags();
+  renderReviewCard();
   updateSheetMeta();
 }
 
@@ -628,7 +663,9 @@ function liveSkeleton() {
           </div>
         </form>
       </div>`}
-    ${host ? `<button class="btn block ghost" id="end-btn" style="margin-top:22px">🏁 End date & publish the report</button>` : ""}
+    <div id="review-card"></div>
+    ${S.room.reportId ? `<a class="btn block ghost" href="#/report/${S.room.reportId}" style="margin-top:10px">📜 See the report card so far</a>` : ""}
+    <p class="small muted center">This date never closes: keep adding questions, reviews and flags whenever. The Hall of Fame updates live 🏆</p>
   `;
 }
 
@@ -643,7 +680,7 @@ function bindLiveBody() {
     if (!t) return;
     if (t.id === "draw-btn") return drawQuestions(1, t);
     if (t.id === "hand-btn") return drawQuestions(5, t);
-    if (t.id === "end-btn") return confirmEnd();
+    if (t.id === "review-btn") return openReviewEditor();
     if (t.id === "share-btn") return shareInvite();
     if (t.id === "queue-btn") return openSheet(pendingForMe().map((r) => r.n));
     if (t.dataset.review) return openSheet([+t.dataset.review]);
@@ -1163,33 +1200,6 @@ function enterStealth() {
   document.body.appendChild(el);
 }
 
-function confirmEnd() {
-  const o = document.createElement("div");
-  o.className = "overlay";
-  o.innerHTML = `
-    <div class="card stack center">
-      <div style="font-size:3rem">🏁</div>
-      <h2>Publish the findings?</h2>
-      <p class="muted">This ends the live review and puts the report card in the Hall of Fame.</p>
-      ${(() => {
-        const unrated = S.room.rounds.filter((r) => !Object.values(r.votes).some((v) => !v.host)).length;
-        const mine = pendingForMe().length;
-        return [
-          mine ? `<p class="small" style="font-weight:700">📝 You haven't scored ${mine} question${mine === 1 ? "" : "s"} yet.</p>` : "",
-          unrated ? `<p class="small" style="font-weight:700">⏳ ${unrated} question${unrated === 1 ? " has" : "s have"} no reviewer scores yet.</p>` : "",
-        ].join("");
-      })()}
-      <button class="btn primary block" id="yes">Publish 📜💖</button>
-      <button class="btn block" id="no">Not yet, it's going well 👀</button>
-    </div>`;
-  document.body.appendChild(o);
-  $("#no", o).onclick = () => o.remove();
-  $("#yes", o).onclick = () => {
-    send({ type: "end" });
-    o.remove();
-  };
-}
-
 // ---------- incoming effects
 function onFx(m) {
   const meName = S.me?.name;
@@ -1249,8 +1259,11 @@ function onFx(m) {
       toast(`🦸‍♀️ ${m.name} is calling you NOW`, 4000);
       buzz([60, 40, 60]);
       break;
-    case "ended":
-      confetti(70);
+    case "review":
+      if (!isHost()) {
+        toast(`📚 ${S.room?.hostName} updated the book review`);
+        confetti(14, ["📚", "⭐", "✏️"]);
+      }
       break;
   }
 }
@@ -1274,8 +1287,204 @@ function showSOS(name) {
   };
 }
 
+// ---------------------------------------------------------------- BOOK REVIEW (of the date, by the person on it)
+const RV_SCALES = [
+  ["bread", "🍞", "Bread knowledge"],
+  ["retriever", "🐶", "Golden retriever energy"],
+  ["villain", "🦹", "Villain arc potential"],
+  ["mum", "👵", "Mum approval odds"],
+  ["zombie", "🧟", "Zombie apocalypse survival"],
+  ["textback", "📱", "Text-back speed"],
+  ["totebag", "👜", "Tote bag energy"],
+  ["ducks", "🦆", "Would feed ducks with you"],
+  ["karaoke", "🎤", "Karaoke commitment"],
+  ["map", "🧭", "Can read a map"],
+];
+const RV_CHOICES = {
+  genre: [["Romcom", "💕"], ["Slow burn", "🔥"], ["Thriller", "🔪"], ["Cosy mystery", "🕵️"], ["Horror", "👻"], ["Fantasy epic", "🐉"], ["Self-help", "🧘"], ["IKEA instructions", "🔧"], ["Choose your own adventure", "🎲"], ["Tragedy", "🎭"]],
+  shelf: [["Re-reading immediately", "💌"], ["Lending to a friend", "🤝"], ["Did not finish", "🛑"], ["Charity shop donation", "🛍️"], ["Burn after reading", "🔥"]],
+  bestRead: [["On a beach", "🏖️"], ["In the bath", "🛁"], ["At 3am", "🌙"], ["On a long train", "🚂"], ["Never", "🙅‍♀️"]],
+  cover: [["Better than the cover", "📖✨"], ["Exactly as advertised", "📦"], ["Should've judged it by the cover", "🫣"]],
+};
+const RV_LABEL = { genre: "Genre", shelf: "Shelf", bestRead: "Best read", cover: "Cover vs contents" };
+const emojiFor = (group, v) => RV_CHOICES[group].find(([x]) => x === v)?.[1] || "";
+const RV_SILLY_NOTES = [
+  "p.3: ordered a 'flat white, but make it fun'.",
+  "p.17: plot twist. Owns a kayak.",
+  "p.29: mentioned their ex. Twice. Foreshadowing?",
+  "p.44: surprisingly good at mini golf.",
+  "p.51: called the waiter 'boss'. Noted.",
+  "p.68: laughed at my joke before the punchline. Suspicious.",
+  "p.80: knows the difference between a croissant and a pain au chocolat.",
+];
+
+function timeAgo(sec) {
+  const m = Math.max(0, Math.round((Date.now() / 1000 - sec) / 60));
+  if (m < 2) return "just now";
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+function starsHTML(n, max = 5) {
+  return `<span class="stars" aria-label="${n || 0} out of ${max} stars">${"★".repeat(n || 0)}<span class="off">${"★".repeat(max - (n || 0))}</span></span>`;
+}
+function pipsHTML(icon, n) {
+  return `<span class="pips">${Array.from({ length: 5 }, (_, i) => `<i class="${i < n ? "" : "off"}">${icon}</i>`).join("")}</span>`;
+}
+
+function hasReview(rv) {
+  return !!(rv && (rv.stars || rv.blurb || rv.quote || rv.notes?.length || Object.keys(rv.scales || {}).length || rv.genre || rv.shelf));
+}
+
+function bookReviewHTML(rv, { dateName, hostName }) {
+  if (!hasReview(rv)) return "";
+  const scales = RV_SCALES.filter(([k]) => rv.scales?.[k]);
+  const facts = ["bestRead", "cover"].filter((k) => rv[k]);
+  return `
+    <div class="book">
+      <div class="book-cover">
+        <div class="spine"></div>
+        <div class="book-inner">
+          ${rv.genre ? `<span class="sticker flat lilac">${emojiFor("genre", rv.genre)} ${esc(rv.genre)}</span>` : ""}
+          <h2 class="book-title">${esc(rv.title || dateName)}</h2>
+          <p class="book-by">a review by ${esc(hostName)}</p>
+          ${rv.stars ? `<div class="book-stars">${starsHTML(rv.stars)}</div>` : ""}
+          ${rv.shelf ? `<span class="shelf-stamp">${emojiFor("shelf", rv.shelf)} ${esc(rv.shelf)}</span>` : ""}
+        </div>
+      </div>
+      ${rv.quote ? `<blockquote class="pull-quote">“${esc(rv.quote)}”<cite>— ${esc(dateName)}, actually said this</cite></blockquote>` : ""}
+      ${rv.blurb ? `<div class="book-blurb"><h3>The review</h3><p>${esc(rv.blurb).replace(/\n/g, "<br>")}</p></div>` : ""}
+      ${rv.notes?.length ? `<div class="margin-notes"><h3>Notes in the margins ✏️</h3>${rv.notes.map((n, i) => `<div class="margin-note" style="--tilt:${[-2, 1.5, -1, 2, -1.5][i % 5]}deg">${esc(n)}</div>`).join("")}</div>` : ""}
+      ${scales.length ? `<div class="scales"><h3>Very scientific ratings</h3>${scales.map(([k, icon, label]) => `<div class="scale-row"><span>${esc(label)}</span>${pipsHTML(icon, rv.scales[k])}</div>`).join("")}</div>` : ""}
+      ${facts.length || rv.fansOf ? `<div class="book-facts">${facts.map((k) => `<div><b>${RV_LABEL[k]}</b>${emojiFor(k, rv[k])} ${esc(rv[k])}</div>`).join("")}${rv.fansOf ? `<div><b>For fans of</b>${esc(rv.fansOf)}</div>` : ""}</div>` : ""}
+      ${rv.warnings?.length ? `<div class="warnings"><b>⚠️ Content warnings:</b> ${rv.warnings.map((w) => `<span class="warn-chip">${esc(w)}</span>`).join("")}</div>` : ""}
+    </div>`;
+}
+
+function renderReviewCard() {
+  const el = $("#review-card");
+  if (!el || !S.room) return;
+  const rv = S.room.review;
+  const host = isHost();
+  if (!hasReview(rv)) {
+    el.innerHTML = host
+      ? `<div class="card book-cta"><div class="row"><span style="font-size:2.2rem">📚</span><div class="grow"><h3>Write their book review</h3><p class="small muted" style="margin:2px 0 0">Stars, genre, notes in the margins and some very strange categories.</p></div></div><button class="btn lilac block" id="review-btn" style="margin-top:12px">Start reviewing ✍️</button></div>`
+      : "";
+    return;
+  }
+  el.innerHTML = `
+    <div class="card book-mini">
+      <div class="row spread"><h3>📚 ${host ? "Your" : `${esc(S.room.hostName)}'s`} book review</h3>${rv.stars ? starsHTML(rv.stars) : ""}</div>
+      <p class="small" style="margin:6px 0 0">${[rv.genre && `${emojiFor("genre", rv.genre)} ${esc(rv.genre)}`, rv.shelf && `${emojiFor("shelf", rv.shelf)} ${esc(rv.shelf)}`].filter(Boolean).join(" · ") || "Draft in progress…"}</p>
+      ${rv.quote ? `<p class="small muted" style="margin:6px 0 0">“${esc(rv.quote)}”</p>` : ""}
+      <div class="row" style="margin-top:12px">
+        ${S.room.reportId ? `<a class="btn sm" href="#/report/${S.room.reportId}">Read it in full 📖</a>` : ""}
+        ${host ? `<button class="btn sm lilac" id="review-btn">Edit ✍️</button>` : ""}
+      </div>
+    </div>`;
+}
+
+function openReviewEditor() {
+  const r = S.room;
+  const d = JSON.parse(JSON.stringify(r.review || {}));
+  d.scales = d.scales || {};
+  const chipGroup = (group) => `
+    <div class="field"><span class="lbl">${RV_LABEL[group]}</span>
+      <div class="pick-chips" data-group="${group}">${RV_CHOICES[group].map(([v, e]) => `<button type="button" class="chip ${d[group] === v ? "on" : ""}" data-v="${esc(v)}">${e} ${esc(v)}</button>`).join("")}</div>
+    </div>`;
+  const o = document.createElement("div");
+  o.className = "overlay sheet-overlay";
+  o.innerHTML = `
+    <div class="sheet card review-sheet" role="dialog" aria-modal="true">
+      <div class="row spread"><h2>📚 Book review</h2><button class="icon-btn" data-close style="width:36px;height:36px;font-size:1rem">✕</button></div>
+      <p class="small muted" style="margin:4px 0 14px">Review ${esc(r.dateName)} like a book. Your crew can read it, and it goes on the Hall of Fame.</p>
+      <form id="review-form" class="stack">
+        <label class="field"><span>Book title</span><input class="input" name="title" maxlength="60" value="${esc(d.title || "")}" placeholder="${esc(r.dateName)}: A Novel" /></label>
+        <div class="field"><span class="lbl">Stars</span><div class="star-pick">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-star="${n}" class="${(d.stars || 0) >= n ? "on" : ""}" aria-label="${n} stars">★</button>`).join("")}</div></div>
+        ${chipGroup("genre")}
+        ${chipGroup("shelf")}
+        <label class="field"><span>Pull quote (something they actually said)</span><input class="input" name="quote" maxlength="140" value="${esc(d.quote || "")}" placeholder="I don't really believe in sauce" /></label>
+        <label class="field"><span>The review</span><textarea class="input" name="blurb" maxlength="600" placeholder="A gripping page-turner, if the pages were mostly about fantasy football. Strong opening, saggy middle, surprise ending (paid for dessert).">${esc(d.blurb || "")}</textarea></label>
+        <label class="field"><span>Notes in the margins (one per line) <button type="button" class="link-btn" id="silly-note">🎲 add a silly one</button></span><textarea class="input" name="notes" maxlength="1000" placeholder="p.12: mentioned his ex. Twice.&#10;p.40: surprisingly good at mini golf">${esc((d.notes || []).join("\n"))}</textarea></label>
+        <div class="field"><span class="lbl">Very scientific ratings</span>
+          <div class="scale-pick">${RV_SCALES.map(([k, icon, label]) => `
+            <div class="scale-row"><span>${esc(label)}</span><span class="pips pick" data-scale="${k}">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-n="${n}" class="${(d.scales[k] || 0) >= n ? "" : "off"}">${icon}</button>`).join("")}</span></div>`).join("")}
+          </div>
+        </div>
+        ${chipGroup("bestRead")}
+        ${chipGroup("cover")}
+        <label class="field"><span>Content warnings (comma separated)</span><input class="input" name="warnings" maxlength="300" value="${esc((d.warnings || []).join(", "))}" placeholder="crypto, gym selfies, owns a kayak" /></label>
+        <label class="field"><span>Recommended for fans of…</span><input class="input" name="fansOf" maxlength="80" value="${esc(d.fansOf || "")}" placeholder="beige, podcasts, and saying 'no worries'" /></label>
+        <div class="row">
+          <button type="button" class="btn sm ghost" id="rv-random" title="Randomise the ratings">🎲 Random</button>
+          <button class="btn primary grow">Publish review 📚</button>
+        </div>
+      </form>
+    </div>`;
+  document.body.appendChild(o);
+  const f = $("#review-form", o);
+  const close = () => o.remove();
+  o.addEventListener("click", (e) => {
+    if (e.target === o || e.target.closest("[data-close]")) return close();
+    const star = e.target.closest("[data-star]");
+    if (star) {
+      const n = +star.dataset.star;
+      d.stars = d.stars === n ? n - 1 || null : n;
+      $$("[data-star]", o).forEach((b) => b.classList.toggle("on", (d.stars || 0) >= +b.dataset.star));
+      buzz(10);
+      return;
+    }
+    const chip = e.target.closest(".pick-chips .chip");
+    if (chip) {
+      const group = chip.parentElement.dataset.group;
+      d[group] = d[group] === chip.dataset.v ? null : chip.dataset.v;
+      $$(".chip", chip.parentElement).forEach((c) => c.classList.toggle("on", c.dataset.v === d[group]));
+      return;
+    }
+    const pip = e.target.closest(".pips.pick [data-n]");
+    if (pip) {
+      const k = pip.parentElement.dataset.scale;
+      const n = +pip.dataset.n;
+      d.scales[k] = d.scales[k] === n ? n - 1 : n;
+      $$("[data-n]", pip.parentElement).forEach((b) => b.classList.toggle("off", +b.dataset.n > (d.scales[k] || 0)));
+      buzz(8);
+      return;
+    }
+    if (e.target.closest("#rv-random")) {
+      RV_SCALES.forEach(([k]) => (d.scales[k] = 1 + Math.floor(Math.random() * 5)));
+      $$(".pips.pick", o).forEach((p) => $$("[data-n]", p).forEach((b) => b.classList.toggle("off", +b.dataset.n > d.scales[p.dataset.scale])));
+      toast("Ratings randomised. Science! 🧪");
+      return;
+    }
+    if (e.target.closest("#silly-note")) {
+      const t = f.notes;
+      t.value = (t.value.trim() ? t.value.trim() + "\n" : "") + pick(RV_SILLY_NOTES);
+    }
+  });
+  f.onsubmit = (e) => {
+    e.preventDefault();
+    send({
+      type: "review",
+      review: {
+        ...d,
+        title: f.title.value,
+        quote: f.quote.value,
+        blurb: f.blurb.value,
+        notes: f.notes.value.split("\n"),
+        warnings: f.warnings.value.split(","),
+        fansOf: f.fansOf.value,
+      },
+    });
+    close();
+    confetti(30, ["📚", "✏️", "⭐", ...HEARTS]);
+    toast("Review published 📚 The literary world trembles");
+  };
+}
+
 // ---------------------------------------------------------------- REPORT CARD
-function reportHTML(rep, { reportId } = {}) {
+function reportHTML(rep, { reportId, live = true } = {}) {
   const decision = rep.score === null ? "WITHDRAWN" : rep.score >= 9 ? "ACCEPTED" : rep.score >= 7.5 ? "MINOR REVISIONS" : rep.score >= 6 ? "MAJOR REVISIONS" : rep.score >= 4.5 ? "REDIRECTED" : rep.score >= 3 ? "DESK REJECT" : "RETRACTED";
   const r2 = reviewer2For(rep.score, (rep.rounds?.length || 0) + Math.round((rep.score || 0) * 3));
   const roundRow = (r) => `
@@ -1292,7 +1501,8 @@ function reportHTML(rep, { reportId } = {}) {
     </div>`;
   return `
     <div class="card pink report-head">
-      <span class="sticker flat">Journal of Romantic Science · Vol. ${new Date(rep.endedAt || Date.now()).getFullYear()}</span>
+      <span class="sticker flat">Journal of Romantic Science · Vol. ${new Date(rep.updatedAt || rep.endedAt || Date.now()).getFullYear()}</span>
+      ${live ? `<p class="small" style="margin:10px 0 0"><span class="live-dot"></span> Still open: the review continues</p>` : ""}
       <p class="small" style="margin:14px 0 2px;font-weight:700">${esc(rep.hostName)} × ${esc(rep.dateName)}</p>
       <span class="big-emoji">${rep.emoji}</span>
       <div class="score">${fmt(rep.score)}</div>
@@ -1307,19 +1517,21 @@ function reportHTML(rep, { reportId } = {}) {
       <div class="stat"><div class="v">${rep.reactions || 0}</div><div class="l">reactions</div></div>
       <div class="stat"><div class="v">${rep.minutes}m</div><div class="l">duration</div></div>
     </div>
-    ${r2 ? `<div class="reviewer2"><span class="av">🧐</span><div><b>Reviewer 2's final comments:</b> ${esc(r2)}</div></div>` : ""}
+    ${bookReviewHTML(rep.review, rep)}
+    ${r2 ? `<div class="reviewer2"><span class="av">🧐</span><div><b>Reviewer 2's comments so far:</b> ${esc(r2)}</div></div>` : ""}
     ${rep.best ? `<div class="card mint"><span class="sticker mint">🏅 Best-cited answer</span><p style="font-weight:700;margin:12px 0 4px">${esc(rep.best.q.text)}</p>${rep.best.gist ? `<p class="small" style="margin:0">💬 ${esc(rep.best.gist)}</p>` : ""}<p class="display" style="font-weight:800;margin:6px 0 0">${fmt(rep.best.combined)}/10</p></div>` : ""}
     ${rep.worst ? `<div class="card" style="background:#ffd1d1"><span class="sticker pink">🫠 Most controversial</span><p style="font-weight:700;margin:12px 0 4px">${esc(rep.worst.q.text)}</p>${rep.worst.gist ? `<p class="small" style="margin:0">💬 ${esc(rep.worst.gist)}</p>` : ""}<p class="display" style="font-weight:800;margin:6px 0 0">${fmt(rep.worst.combined)}/10</p></div>` : ""}
     ${rep.rounds.length ? `<div class="card"><h3>Full findings</h3>${rep.rounds.map(roundRow).join("")}</div>` : ""}
     ${rep.crew.length ? `<p class="center small muted">Peer reviewed by ${rep.crew.map(esc).join(", ")} 🔬</p>` : ""}
     <div class="row wrap" style="justify-content:center">
+      ${rep.code ? (store.get("host:" + rep.code) ? `<a class="btn lilac" href="#/host/${esc(rep.code)}">💘 Back to my date</a>` : `<a class="btn lilac" href="#/room/${esc(rep.code)}">🔬 Open the live room</a>`) : ""}
       <button class="btn primary" id="share-report">Share report 💌</button>
       <a class="btn mint" href="#/fame">Hall of Fame 🏆</a>
       <a class="btn" href="#/">Home 🏠</a>
     </div>`;
 }
 
-function bindReport(rep, reportId) {
+function bindReport(rep, reportId, celebrate = true) {
   const btn = $("#share-report");
   if (!btn) return;
   btn.onclick = () => {
@@ -1328,7 +1540,7 @@ function bindReport(rep, reportId) {
     if (navigator.share) navigator.share({ title: "Peer Review report", text, url }).catch(() => {});
     else navigator.clipboard?.writeText(`${text}\n${url}`).then(() => toast("Report copied 📋💖"));
   };
-  if (rep.score >= 7.5) setTimeout(() => confetti(50), 300);
+  if (celebrate && rep.score >= 7.5) setTimeout(() => confetti(50), 300);
 }
 
 async function viewReport(id) {
@@ -1336,10 +1548,27 @@ async function viewReport(id) {
   app.innerHTML = `<div class="center" style="margin-top:30vh"><div class="beat" style="font-size:3rem">📜</div></div>`;
   try {
     const row = await api(`/api/dates/${encodeURIComponent(id)}`);
-    app.innerHTML = `
-      <div class="topbar"><a class="icon-btn" href="#/fame">←</a><div class="title"><h2>Report #${esc(id)}</h2></div></div>
-      <div class="stack">${reportHTML(row.report, { reportId: row.id })}</div>`;
-    bindReport(row.report, row.id);
+    const draw = (row, first) => {
+      const y = window.scrollY;
+      app.innerHTML = `
+        <div class="topbar"><a class="icon-btn" href="#/fame">←</a><div class="title"><h2>Report #${esc(id)}</h2><span class="conn small">live</span></div></div>
+        <div class="stack">${reportHTML(row.report, { reportId: row.id })}
+          ${!store.get("host:" + row.code) ? `<p class="center small"><a href="#/host/${esc(row.code)}" class="muted">I'm the one on this date 💘</a></p>` : ""}
+        </div>`;
+      bindReport(row.report, row.id, first);
+      if (!first) window.scrollTo(0, y);
+    };
+    draw(row, true);
+    let last = JSON.stringify(row.report);
+    S.poll = setInterval(async () => {
+      if (S.view !== "report" || document.hidden) return;
+      const fresh = await api(`/api/dates/${encodeURIComponent(id)}`).catch(() => null);
+      const sig = fresh && JSON.stringify(fresh.report);
+      if (fresh && sig !== last) {
+        last = sig;
+        draw(fresh, false);
+      }
+    }, 15000);
   } catch (err) {
     app.innerHTML = `<div class="stack" style="margin-top:20px">${passCardHTML()}<div class="card center"><h2>${err.status === 401 ? "🔐 Crew only" : "💔 Report not found"}</h2><a class="btn" href="#/" style="margin-top:12px">Home</a></div></div>`;
     bindPass(() => route());
@@ -1464,17 +1693,22 @@ async function viewFame() {
   bindPass(() => route());
   try {
     const rows = await api("/api/dates");
-    const medal = (i) => ["🥇", "🥈", "🥉"][i] || "💌";
+    const scored = rows.filter((r) => r.score !== null);
+    const medal = (r) => {
+      const i = scored.indexOf(r);
+      return i < 0 ? "🌱" : ["🥇", "🥈", "🥉"][i] || "💌";
+    };
     $("#fame").innerHTML = rows.length
       ? rows
           .map(
             (r, i) => `
         <a class="fame-item" href="#/report/${r.id}">
-          <div class="medal">${medal(i)}</div>
+          <div class="medal">${medal(r)}</div>
           <div class="grow">
-            <div style="font-weight:800" class="display">${esc(r.date_name)}</div>
-            <div class="small muted">${esc(r.verdict)}</div>
-            <div class="small muted">${esc(r.host_name)} · ${new Date(r.created_at * 1000).toLocaleDateString()} · 🚩${r.red_flags} 💚${r.green_flags}</div>
+            <div style="font-weight:800" class="display"><span class="live-dot"></span>${esc(r.date_name)}</div>
+            <div class="small muted">${r.score === null ? "🧐 Awaiting peer review…" : esc(r.verdict)}</div>
+            ${r.review ? `<div class="small">${r.review.stars ? starsHTML(r.review.stars) : ""} ${r.review.shelf ? `${emojiFor("shelf", r.review.shelf)} ${esc(r.review.shelf)}` : r.review.genre ? `${emojiFor("genre", r.review.genre)} ${esc(r.review.genre)}` : ""}</div>` : ""}
+            <div class="small muted">${esc(r.host_name)} · ${r.rounds} question${r.rounds === 1 ? "" : "s"} · 🚩${r.red_flags} 💚${r.green_flags} · ${timeAgo(r.updated_at)}</div>
           </div>
           <div class="sc">${fmt(r.score)}</div>
         </a>`
@@ -1489,6 +1723,14 @@ async function viewFame() {
 // ---------------------------------------------------------------- boot
 heartSky();
 bindLiveBody();
+try {
+  // phones that hosted dates before "Your dates" existed
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    const m = k && k.match(/^pr:host:([A-Z]{4})$/);
+    if (m && !myDates().some((d) => d.code === m[1])) rememberMyDate(m[1]);
+  }
+} catch {}
 api("/api/config")
   .then((c) => (CONFIG = c))
   .catch(() => {})

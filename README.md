@@ -14,7 +14,8 @@ Runs entirely on **Cloudflare Workers**: the Worker serves the app and API, one 
 4. Whenever you get a moment, tap **Fill in ▶** to add a one-line gist and your score for every question in one go.
 5. The crew don't need to watch their phones: when they look, a **"While you were away"** digest shows what happened, and **Review ▶** walks them through every question they haven't rated, one swipe each, with an optional note for the report.
 6. **Reviewer 2** 🧐 comments on every answer, never kindly.
-7. Hit **🏁 End date** to publish the report card: score, a journal-style decision (*Accepted / Minor revisions / Desk reject / Retracted*), best and worst answers, and flag counts.
+7. There's no "end": dates stay open forever. Every date appears in the **Hall of Fame** the moment it starts, and its score and report card update live as people vote. Come back days later to add more questions or reviews.
+8. **📚 Book review**: the person on the date reviews them like a book: title, stars, genre, which shelf they go on (*Re-reading immediately* → *Burn after reading*), a pull quote, handwritten notes in the margins, content warnings, "for fans of…", and very scientific ratings (bread knowledge, golden retriever energy, villain arc potential, mum approval odds, zombie apocalypse survival, text-back speed, tote bag energy and more).
 
 ## Silly extras
 
@@ -65,4 +66,4 @@ src/seed.js    Starter question deck
 public/        Frontend: index.html, styles.css, app.js (no build step)
 ```
 
-Live rooms delete themselves 48 hours after creation. Reports stay in the Hall of Fame forever.
+Dates never close or expire. If a room's live state is ever missing (older dates used to expire after 48 hours), it rebuilds itself from its Hall of Fame record, and the phone that hosted it can take it back.
