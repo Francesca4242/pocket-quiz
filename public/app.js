@@ -494,7 +494,7 @@ async function viewLive(code, role) {
       <div class="card center stack" style="margin-top:40px">
         <div style="font-size:3rem">💔</div>
         <h2>No date with code ${esc(code)}</h2>
-        <p class="muted">Check the code, or the date has expired (rooms last 48 hours).</p>
+        <p class="muted">Double-check the 4-letter code with whoever invited you 💌</p>
         <a class="btn" href="#/">Home</a>
       </div>`;
     return;
